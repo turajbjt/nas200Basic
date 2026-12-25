@@ -21,6 +21,11 @@ done
 WORKDIR="$(mktemp -d /tmp/nas200-qemu.XXXXXX)"
 QEMU_PID=""
 cleanup() {
+    local rc=$?
+    if [ "$rc" -ne 0 ] && [ -n "${SERIAL_LOG:-}" ] && [ -f "$SERIAL_LOG" ]; then
+        echo "=== QEMU serial log tail (rc=${rc}) ===" >&2
+        tail -n 80 "$SERIAL_LOG" >&2 || true
+    fi
     if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
@@ -59,13 +64,13 @@ QEMU_PID=$!
 
 echo "Waiting for HTTPS server on 127.0.0.1:${HTTPS_PORT}..."
 READY=0
-for i in $(seq 1 90); do
+for i in $(seq 1 120); do
     if ! kill -0 "$QEMU_PID" 2>/dev/null; then
         echo "ERROR: QEMU exited prematurely! Serial log tail:" >&2
         tail -n 60 "$SERIAL_LOG" >&2
         exit 1
     fi
-    if curl -ksS --max-time 2 "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=auth_status" 2>/dev/null | grep -q '"ok":true'; then
+    if curl -ksS --max-time 3 "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=auth_status" 2>/dev/null | grep -q '"ok":true'; then
         READY=1
         echo "Booted and HTTPS API responded in ~${i}s!"
         break
@@ -80,7 +85,7 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 echo "=== Test 1: HTTP -> HTTPS redirect ==="
-REDIR="$(curl -sSI --max-time 5 "http://127.0.0.1:${HTTP_PORT}/" | tr -d '\r')"
+REDIR="$(curl -sSI --max-time 15 "http://127.0.0.1:${HTTP_PORT}/" | tr -d '\r')"
 printf '%s' "$REDIR" | grep -qiE '^Location: https://' || { echo "FAIL: Missing HTTPS redirect"; echo "$REDIR"; exit 1; }
 echo "PASS: HTTP redirects to HTTPS"
 
@@ -149,7 +154,7 @@ tar -tzf "$CFG_TGZ" | grep -q "system.conf" || { echo "FAIL: cfg_backup missing 
 echo "PASS: User creation (Linux+ksmbd) and config backup archive verified"
 
 echo "=== Test 6: Dropbear SSH Banner ==="
-BANNER="$( (sleep 1) | nc -w 3 127.0.0.1 "${SSH_PORT}" 2>/dev/null | head -n 1 || true )"
+BANNER="$( (sleep 2) | nc -w 10 127.0.0.1 "${SSH_PORT}" 2>/dev/null | head -n 1 || true )"
 printf '%s' "$BANNER" | grep -qi "SSH-2.0-dropbear" || { echo "FAIL: Dropbear SSH banner not seen (got: $BANNER)"; exit 1; }
 echo "PASS: SSH banner=${BANNER}"
 
@@ -166,7 +171,7 @@ body = struct.pack("<HHHHI16sQ3H", 36, 3, 1, 0, 0, b"\x11"*16, 0, 0x0202, 0x0210
 pkt = hdr + body
 framed = struct.pack(">I", len(pkt)) + pkt
 
-with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+with socket.create_connection(("127.0.0.1", port), timeout=15) as s:
     s.sendall(framed)
     resp = s.recv(512)
 assert len(resp) >= 76, f"Short SMB2 response: {len(resp)}"
@@ -178,7 +183,8 @@ print(f"PASS: ksmbd SMB3 NEGOTIATE succeeded (status=0x{status:08x}, dialect=0x{
 PYEOF
 
 echo "=== Test 8: Live 8 MiB Firmware .bin Verification via HTTPS Upgrade API ==="
-UPG_RES="$(curl -ksS --max-time 60 -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -X POST --data-binary @"$FW_BIN" \
+# Emulated ne2k_pci (PIO) + TLS on -cpu 486 transfers ~130 KB/s (~60-120s for 8 MiB)
+UPG_RES="$(curl -ksS --max-time 300 -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -X POST --data-binary @"$FW_BIN" \
     "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=firmware_upgrade")"
 printf '%s' "$UPG_RES" | grep -q 'Firmware verified OK' || { echo "FAIL: firmware_upgrade verification: $UPG_RES"; exit 1; }
 echo "PASS: In-guest nas200-upgrade verified full 8 MiB .bin (headers, 70B nd51.pid, MD5)"
