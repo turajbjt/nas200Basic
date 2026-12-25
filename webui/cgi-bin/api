@@ -1,0 +1,792 @@
+#!/bin/sh
+# NAS200 Basic JSON CGI API (/cgi-bin/api)
+# Pure POSIX sh + BusyBox, zero external runtime dependencies.
+
+set -u
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+CFG_DIR="/var/nas200/cfg"
+SESS_DIR="/var/run/nas200-sessions"
+SHARE_ROOT="/mnt/shares"
+DL_DIR="/var/nas200/downloads"
+mkdir -p "$SESS_DIR"
+
+# --- Helpers ---
+
+json_esc() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s/\r//g' | awk '{printf "%s%s", (NR>1?"\\n":""), $0}'
+}
+
+send_json() {
+    STATUS="${1:-200 OK}"
+    BODY="${2:-}"
+    [ -n "$BODY" ] || BODY="{}"
+    printf 'Status: %s\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n%s\n' "$STATUS" "$BODY"
+    exit 0
+}
+
+send_err() {
+    CODE="${1:-400 Bad Request}"
+    MSG="$(json_esc "${2:-Request failed}")"
+    send_json "$CODE" "{\"ok\":false,\"error\":\"${MSG}\"}"
+}
+
+urldecode() {
+    printf '%s' "$1" | awk '
+    BEGIN {
+        for (i = 0; i < 256; i++) hex[sprintf("%02x", i)] = hex[sprintf("%02X", i)] = sprintf("%c", i)
+    }
+    {
+        gsub(/\+/, " ")
+        out = ""
+        n = length($0)
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (c == "%" && i + 2 <= n) {
+                h = substr($0, i + 1, 2)
+                if (h in hex) { out = out hex[h]; i += 2; continue }
+            }
+            out = out c
+        }
+        printf "%s", out
+    }'
+}
+
+get_qs() {
+    KEY="$1"
+    printf '%s' "${QUERY_STRING:-}" | tr '&' '\n' | awk -F= -v k="$KEY" '$1==k {print substr($0, length(k)+2); exit}'
+}
+
+# Read POST body (application/x-www-form-urlencoded) for non-upload actions
+POST_BODY=""
+read_post_body() {
+    LEN="${CONTENT_LENGTH:-0}"
+    if [ "$LEN" -gt 0 ] && [ "$LEN" -le 131072 ]; then
+        POST_BODY="$(dd bs=1 count="$LEN" 2>/dev/null || true)"
+    fi
+}
+
+get_post() {
+    KEY="$1"
+    RAW="$(printf '%s' "$POST_BODY" | tr '&' '\n' | awk -F= -v k="$KEY" '$1==k {print substr($0, length(k)+2); exit}')"
+    urldecode "$RAW"
+}
+
+safe_ident() {
+    # Allow only alphanumeric, dash, underscore, dot
+    printf '%s' "$1" | tr -cd 'A-Za-z0-9._-'
+}
+
+safe_conf_val() {
+    # Strip quotes/newlines/backticks/$ to prevent shell injection in system.conf
+    printf '%s' "$1" | tr -d '\r\n"`$\\'
+}
+
+set_conf_key() {
+    K="$1"
+    V="$(safe_conf_val "$2")"
+    F="${CFG_DIR}/system.conf"
+    if grep -q "^${K}=" "$F" 2>/dev/null; then
+        awk -v k="$K" -v v="$V" 'BEGIN{FS=OFS="="} $1==k {print k "=\"" v "\""; next} {print}' "$F" > "${F}.tmp" && mv "${F}.tmp" "$F"
+    else
+        printf '%s="%s"\n' "$K" "$V" >> "$F"
+    fi
+}
+
+# --- Session & CSRF ---
+
+get_cookie_sid() {
+    printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= '$1=="nas200_sid" {print $2; exit}' | tr -cd 'a-f0-9'
+}
+
+CURRENT_USER=""
+CURRENT_CSRF=""
+
+check_session() {
+    SID="$(get_cookie_sid)"
+    [ -n "$SID" ] && [ -f "${SESS_DIR}/${SID}" ] || return 1
+    # Expire sessions older than 8 hours
+    NOW="$(date +%s)"
+    TS="$(awk -F= '$1=="TS"{print $2}' "${SESS_DIR}/${SID}" 2>/dev/null || echo 0)"
+    if [ $((NOW - TS)) -gt 28800 ]; then
+        rm -f "${SESS_DIR}/${SID}"
+        return 1
+    fi
+    CURRENT_USER="$(awk -F= '$1=="USER"{print $2}' "${SESS_DIR}/${SID}")"
+    CURRENT_CSRF="$(awk -F= '$1=="CSRF"{print $2}' "${SESS_DIR}/${SID}")"
+    return 0
+}
+
+require_auth() {
+    if ! check_session; then
+        send_err "401 Unauthorized" "Authentication required"
+    fi
+    if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
+        HDR_CSRF="${HTTP_X_CSRF_TOKEN:-}"
+        [ -z "$HDR_CSRF" ] && HDR_CSRF="$(get_qs csrf)"
+        if [ -z "$HDR_CSRF" ] || [ "$HDR_CSRF" != "$CURRENT_CSRF" ]; then
+            send_err "403 Forbidden" "Invalid or missing CSRF token"
+        fi
+    fi
+}
+
+verify_web_password() {
+    USER="$1"
+    PASS="$2"
+    LINE="$(awk -F: -v u="$USER" '$1==u {print; exit}' "${CFG_DIR}/webpasswd" 2>/dev/null || true)"
+    [ -n "$LINE" ] || return 1
+    SALT="$(echo "$LINE" | cut -d: -f2)"
+    STORED="$(echo "$LINE" | cut -d: -f3)"
+    CALC="$(printf '%s:%s' "$SALT" "$PASS" | sha256sum | awk '{print $1}')"
+    [ "$CALC" = "$STORED" ]
+}
+
+set_web_password() {
+    USER="$1"
+    PASS="$2"
+    SALT="$(dd if=/dev/urandom bs=8 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    HASH="$(printf '%s:%s' "$SALT" "$PASS" | sha256sum | awk '{print $1}')"
+    F="${CFG_DIR}/webpasswd"
+    grep -v "^${USER}:" "$F" 2>/dev/null > "${F}.tmp" || true
+    printf '%s:%s:%s\n' "$USER" "$SALT" "$HASH" >> "${F}.tmp"
+    mv "${F}.tmp" "$F"
+    chmod 0600 "$F"
+}
+
+resolve_share_path() {
+    REL="$(urldecode "$1" | sed 's|^/*||')"
+    case "$REL" in
+        *..* ) return 1 ;;
+    esac
+    if [ -z "$REL" ]; then
+        echo "$SHARE_ROOT"
+        return 0
+    fi
+    TOP="${REL%%/*}"
+    REST="${REL#"$TOP"}"
+    [ -e "${SHARE_ROOT}/${TOP}" ] || return 1
+    BASE_REAL="$(readlink -f "${SHARE_ROOT}/${TOP}")"
+    TARGET="${BASE_REAL}${REST}"
+    # If target exists, verify canonical path stays under BASE_REAL
+    if [ -e "$TARGET" ]; then
+        REAL_T="$(readlink -f "$TARGET")"
+        case "$REAL_T" in
+            "$BASE_REAL"|"$BASE_REAL"/*) echo "$REAL_T"; return 0 ;;
+            *) return 1 ;;
+        esac
+    else
+        PARENT="$(dirname "$TARGET")"
+        [ -d "$PARENT" ] || return 1
+        REAL_P="$(readlink -f "$PARENT")"
+        case "$REAL_P" in
+            "$BASE_REAL"|"$BASE_REAL"/*) echo "${REAL_P}/$(basename "$TARGET")"; return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+ACTION="$(get_qs action)"
+
+# --- Public Auth Endpoints ---
+
+if [ "$ACTION" = "auth_status" ]; then
+    if check_session; then
+        send_json "200 OK" "{\"ok\":true,\"authenticated\":true,\"user\":\"$(json_esc "$CURRENT_USER")\",\"csrf\":\"${CURRENT_CSRF}\"}"
+    else
+        send_json "200 OK" "{\"ok\":true,\"authenticated\":false}"
+    fi
+fi
+
+if [ "$ACTION" = "login" ]; then
+    [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+    read_post_body
+    U="$(safe_ident "$(get_post username)")"
+    P="$(get_post password)"
+    if verify_web_password "$U" "$P"; then
+        SID="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+        CSRF="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+        printf 'USER=%s\nCSRF=%s\nTS=%s\n' "$U" "$CSRF" "$(date +%s)" > "${SESS_DIR}/${SID}"
+        chmod 0600 "${SESS_DIR}/${SID}"
+        SEC_ATTR=""
+        [ "${HTTPS:-off}" = "on" ] && SEC_ATTR="; Secure"
+        printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: nas200_sid=%s; Path=/; HttpOnly; SameSite=Strict%s\r\nCache-Control: no-store\r\n\r\n{"ok":true,"user":"%s","csrf":"%s"}\n' \
+            "$SID" "$SEC_ATTR" "$(json_esc "$U")" "$CSRF"
+        exit 0
+    else
+        sleep 1
+        send_err "401 Unauthorized" "Invalid username or password"
+    fi
+fi
+
+if [ "$ACTION" = "logout" ]; then
+    SID="$(get_cookie_sid)"
+    [ -n "$SID" ] && rm -f "${SESS_DIR}/${SID}"
+    printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: nas200_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n\r\n{"ok":true}\n'
+    exit 0
+fi
+
+# --- All remaining endpoints require authentication ---
+require_auth
+
+# Load current system.conf
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+[ -f /etc/nas200-release ] && . /etc/nas200-release
+
+case "$ACTION" in
+    status)
+        IP="$(ip -4 addr show eth0 2>/dev/null | awk '/inet / {split($2,a,"/"); print a[1]; exit}')"
+        MAC="$(cat /sys/class/net/eth0/address 2>/dev/null || echo '00:00:00:00:00:00')"
+        UPTIME="$(awk '{d=int($1/86400); h=int(($1%86400)/3600); m=int(($1%3600)/60); printf "%dd %dh %dm", d, h, m}' /proc/uptime)"
+        LOAD="$(awk '{print $1" "$2" "$3}' /proc/loadavg)"
+        MEM_TOT="$(awk '/MemTotal:/{print $2}' /proc/meminfo)"
+        MEM_AVAIL="$(awk '/MemAvailable:/{print $2}' /proc/meminfo)"
+        [ -z "$MEM_AVAIL" ] && MEM_AVAIL="$(awk '/MemFree:/{print $2}' /proc/meminfo)"
+        MEM_USED=$((MEM_TOT - MEM_AVAIL))
+        SWAP_TOT="$(awk '/SwapTotal:/{print $2}' /proc/meminfo)"
+        SWAP_FREE="$(awk '/SwapFree:/{print $2}' /proc/meminfo)"
+        SWAP_USED=$((SWAP_TOT - SWAP_FREE))
+        NOW_STR="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+        NTP_ST="$(cat /var/run/nas200-ntp.status 2>/dev/null || echo 'Pending')"
+        DDNS_ST="$(cat /var/run/nas200-ddns.status 2>/dev/null || echo 'Disabled')"
+        SSH_UP="$(pidof dropbear >/dev/null 2>&1 && echo true || echo false)"
+        SMB_UP="$(pidof ksmbd.mountd >/dev/null 2>&1 && echo true || echo false)"
+        KERNEL="$(uname -r)"
+
+        # Volumes JSON array
+        VOLS="["
+        FIRST=1
+        for m in /mnt/volumes/* /mnt/usb/*; do
+            [ -d "$m" ] && mountpoint -q "$m" 2>/dev/null || continue
+            DF_LINE="$(df -kP "$m" | awk 'NR==2{print $1"|"$2"|"$3"|"$4"|"$5}')"
+            DEV="$(echo "$DF_LINE" | cut -d'|' -f1)"
+            TOT="$(echo "$DF_LINE" | cut -d'|' -f2)"
+            USE="$(echo "$DF_LINE" | cut -d'|' -f3)"
+            AVL="$(echo "$DF_LINE" | cut -d'|' -f4)"
+            PCT="$(echo "$DF_LINE" | cut -d'|' -f5 | tr -d '%')"
+            FST="$(awk -v mp="$m" '$2==mp{print $3; exit}' /proc/mounts)"
+            [ "$FIRST" -eq 0 ] && VOLS="${VOLS},"
+            FIRST=0
+            VOLS="${VOLS}{\"name\":\"$(json_esc "$(basename "$m")")\",\"mount\":\"$(json_esc "$m")\",\"device\":\"$(json_esc "$DEV")\",\"fstype\":\"$(json_esc "$FST")\",\"total_kb\":${TOT:-0},\"used_kb\":${USE:-0},\"avail_kb\":${AVL:-0},\"pct\":${PCT:-0}}"
+        done
+        VOLS="${VOLS}]"
+
+        # RAID status
+        RAID_TXT="$(cat /proc/mdstat 2>/dev/null || echo 'None')"
+
+        # USB ports
+        U1="$(mountpoint -q /mnt/usb/usb1 2>/dev/null && echo 'Connected' || echo 'Not Connected')"
+        U2="$(mountpoint -q /mnt/usb/usb2 2>/dev/null && echo 'Connected' || echo 'Not Connected')"
+
+        send_json "200 OK" "{\"ok\":true,\"hostname\":\"$(json_esc "${HOSTNAME:-NAS200}")\",\"description\":\"$(json_esc "${DESCRIPTION:-}")\",\"workgroup\":\"$(json_esc "${WORKGROUP:-WORKGROUP}")\",\"version\":\"$(json_esc "${NAS200_VERSION:-1.0.0}")\",\"build_date\":\"$(json_esc "${NAS200_BUILD_DATE:-}")\",\"kernel\":\"$(json_esc "$KERNEL")\",\"ip\":\"$(json_esc "${IP:-}")\",\"mac\":\"$(json_esc "$MAC")\",\"uptime\":\"$(json_esc "$UPTIME")\",\"load\":\"$(json_esc "$LOAD")\",\"date\":\"$(json_esc "$NOW_STR")\",\"ntp_status\":\"$(json_esc "$NTP_ST")\",\"ddns_status\":\"$(json_esc "$DDNS_ST")\",\"mem_total_kb\":${MEM_TOT:-0},\"mem_used_kb\":${MEM_USED:-0},\"swap_total_kb\":${SWAP_TOT:-0},\"swap_used_kb\":${SWAP_USED:-0},\"services\":{\"https\":true,\"ssh\":${SSH_UP},\"smb\":${SMB_UP}},\"usb1\":\"${U1}\",\"usb2\":\"${U2}\",\"raid\":\"$(json_esc "$RAID_TXT")\",\"volumes\":${VOLS}}"
+        ;;
+
+    files_list)
+        REL="$(get_qs path)"
+        DIR="$(resolve_share_path "$REL")" || send_err "400 Bad Request" "Invalid path"
+        [ -d "$DIR" ] || send_err "404 Not Found" "Directory not found"
+        ITEMS="["
+        FIRST=1
+        for entry in "$DIR"/*; do
+            [ -e "$entry" ] || continue
+            NAME="$(basename "$entry")"
+            case "$NAME" in .*) continue ;; esac
+            TYPE="file"
+            [ -d "$entry" ] && TYPE="dir"
+            SIZE=0
+            [ "$TYPE" = "file" ] && SIZE="$(stat -c '%s' "$entry" 2>/dev/null || echo 0)"
+            MTIME="$(stat -c '%Y' "$entry" 2>/dev/null || echo 0)"
+            [ "$FIRST" -eq 0 ] && ITEMS="${ITEMS},"
+            FIRST=0
+            ITEMS="${ITEMS}{\"name\":\"$(json_esc "$NAME")\",\"type\":\"${TYPE}\",\"size\":${SIZE},\"mtime\":${MTIME}}"
+        done
+        ITEMS="${ITEMS}]"
+        send_json "200 OK" "{\"ok\":true,\"path\":\"$(json_esc "$(urldecode "$REL")")\",\"items\":${ITEMS}}"
+        ;;
+
+    files_mkdir)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        REL="$(get_post path)"
+        NAME="$(get_post name | tr -d '/\r\n')"
+        [ -n "$NAME" ] && [ "$NAME" != "." ] && [ "$NAME" != ".." ] || send_err "400 Bad Request" "Invalid folder name"
+        BASE="$(resolve_share_path "$REL")" || send_err "400 Bad Request" "Invalid path"
+        [ "$BASE" != "$SHARE_ROOT" ] || send_err "400 Bad Request" "Create folders inside a share"
+        mkdir -p "${BASE}/${NAME}" || send_err "500 Internal Server Error" "Failed to create folder"
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    files_delete)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        REL="$(get_post path)"
+        [ -n "$REL" ] || send_err "400 Bad Request" "Path required"
+        TARGET="$(resolve_share_path "$REL")" || send_err "400 Bad Request" "Invalid path"
+        [ "$TARGET" != "$SHARE_ROOT" ] || send_err "400 Bad Request" "Cannot delete root"
+        # Refuse deleting a top-level share mountpoint directly
+        case "$(urldecode "$REL" | sed 's|^/*||; s|/*$||')" in
+            */*) ;;
+            *) send_err "400 Bad Request" "Cannot delete top-level share here; use Shared Folders" ;;
+        esac
+        rm -rf "$TARGET" || send_err "500 Internal Server Error" "Delete failed"
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    files_upload)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        REL="$(get_qs path)"
+        FNAME="$(urldecode "$(get_qs filename)" | tr -d '/\r\n')"
+        [ -n "$FNAME" ] && [ "$FNAME" != "." ] && [ "$FNAME" != ".." ] || send_err "400 Bad Request" "Invalid filename"
+        DIR="$(resolve_share_path "$REL")" || send_err "400 Bad Request" "Invalid destination path"
+        [ "$DIR" != "$SHARE_ROOT" ] && [ -d "$DIR" ] || send_err "400 Bad Request" "Select a share directory"
+        cat > "${DIR}/${FNAME}" || send_err "500 Internal Server Error" "Upload write failed"
+        send_json "200 OK" "{\"ok\":true,\"filename\":\"$(json_esc "$FNAME")\"}"
+        ;;
+
+    media_list)
+        CAT="$(get_qs category)"
+        TMP_ML="/tmp/.ml.$$"
+        : > "$TMP_ML"
+        COUNT=0
+        for s in "${SHARE_ROOT}"/*; do
+            [ -e "$s" ] || continue
+            SNAME="$(basename "$s")"
+            SREAL="$(readlink -f "$s")"
+            [ -d "$SREAL" ] || continue
+            TMP_FL="/tmp/.mfl.$$"
+            find "$SREAL" -maxdepth 3 -type f 2>/dev/null | head -n 200 > "$TMP_FL"
+            while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                EXT="$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')"
+                MTYPE=""
+                case "$EXT" in
+                    jpg|jpeg|png|gif|webp) MTYPE="photo" ;;
+                    mp3|flac|ogg|wav|m4a|opus) MTYPE="audio" ;;
+                    mp4|webm) MTYPE="video" ;;
+                    *) continue ;;
+                esac
+                if [ -n "$CAT" ] && [ "$CAT" != "all" ] && [ "$CAT" != "$MTYPE" ]; then
+                    continue
+                fi
+                REL_SUB="${f#"$SREAL"}"
+                REL_PATH="${SNAME}${REL_SUB}"
+                SIZE="$(stat -c '%s' "$f" 2>/dev/null || echo 0)"
+                [ -s "$TMP_ML" ] && printf ',' >> "$TMP_ML"
+                printf '{"name":"%s","path":"%s","type":"%s","size":%s}' \
+                    "$(json_esc "$(basename "$f")")" "$(json_esc "$REL_PATH")" "$MTYPE" "$SIZE" >> "$TMP_ML"
+                COUNT=$((COUNT + 1))
+                [ "$COUNT" -ge 150 ] && break
+            done < "$TMP_FL"
+            rm -f "$TMP_FL"
+            [ "$COUNT" -ge 150 ] && break
+        done
+        ITEMS="[$(cat "$TMP_ML")]"
+        rm -f "$TMP_ML"
+        send_json "200 OK" "{\"ok\":true,\"items\":${ITEMS}}"
+        ;;
+
+    downloads_list)
+        ITEMS="["
+        FIRST=1
+        for m in "${DL_DIR}"/*.meta; do
+            [ -f "$m" ] || continue
+            DID="$(awk -F= '$1=="ID"{print $2}' "$m")"
+            DURL="$(awk -F= '$1=="URL"{print substr($0,5)}' "$m")"
+            DOUT="$(awk -F= '$1=="OUT"{print substr($0,5)}' "$m")"
+            DSTAT="$(awk -F= '$1=="STATUS"{print $2}' "$m")"
+            DSTART="$(awk -F= '$1=="STARTED"{print substr($0,9)}' "$m")"
+            DSIZE=0
+            [ -f "$DOUT" ] && DSIZE="$(stat -c '%s' "$DOUT" 2>/dev/null || echo 0)"
+            [ "$FIRST" -eq 0 ] && ITEMS="${ITEMS},"
+            FIRST=0
+            ITEMS="${ITEMS}{\"id\":\"$(json_esc "$DID")\",\"url\":\"$(json_esc "$DURL")\",\"file\":\"$(json_esc "$(basename "$DOUT")")\",\"status\":\"$(json_esc "$DSTAT")\",\"started\":\"$(json_esc "$DSTART")\",\"size\":${DSIZE}}"
+        done
+        ITEMS="${ITEMS}]"
+        send_json "200 OK" "{\"ok\":true,\"items\":${ITEMS}}"
+        ;;
+
+    downloads_add)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        URL="$(get_post url)"
+        SHARE="$(safe_ident "$(get_post share)")"
+        [ -n "$SHARE" ] && [ -e "${SHARE_ROOT}/${SHARE}" ] && DEST="$(readlink -f "${SHARE_ROOT}/${SHARE}")/Downloads" || DEST="/mnt/shares/Public/Downloads"
+        ID="$(/usr/sbin/nas200-dl add "$URL" "$DEST" 2>&1)" || send_err "400 Bad Request" "$ID"
+        send_json "200 OK" "{\"ok\":true,\"id\":\"$(json_esc "$ID")\"}"
+        ;;
+
+    downloads_cancel)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        ID="$(safe_ident "$(get_post id)")"
+        /usr/sbin/nas200-dl cancel "$ID"
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    downloads_clear)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        /usr/sbin/nas200-dl clear
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    users_list)
+        USERS="["
+        FIRST=1
+        if [ -f "${CFG_DIR}/users.conf" ]; then
+            while IFS='|' read -r uname udesc; do
+                [ -z "$uname" ] && continue
+                [ "$FIRST" -eq 0 ] && USERS="${USERS},"
+                FIRST=0
+                USERS="${USERS}{\"username\":\"$(json_esc "$uname")\",\"description\":\"$(json_esc "$udesc")\"}"
+            done < "${CFG_DIR}/users.conf"
+        fi
+        USERS="${USERS}]"
+        KEYS="$(cat "${CFG_DIR}/ssh_authorized_keys" 2>/dev/null || true)"
+        send_json "200 OK" "{\"ok\":true,\"users\":${USERS},\"ssh_keys\":\"$(json_esc "$KEYS")\"}"
+        ;;
+
+    users_add)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        U="$(safe_ident "$(get_post username)")"
+        P="$(get_post password)"
+        DESC="$(safe_conf_val "$(get_post description)" | tr -d '|')"
+        [ -n "$U" ] && [ "$U" != "root" ] && [ "$U" != "admin" ] || send_err "400 Bad Request" "Invalid username"
+        [ -n "$P" ] || send_err "400 Bad Request" "Password required"
+        id "$U" >/dev/null 2>&1 || adduser -D -H -s /bin/false "$U" >/dev/null 2>&1 || true
+        printf '%s:%s\n' "$U" "$P" | chpasswd >/dev/null 2>&1 || true
+        /usr/sbin/nas200-smb adduser "$U" "$P"
+        grep -v "^${U}|" "${CFG_DIR}/users.conf" 2>/dev/null > "${CFG_DIR}/users.conf.tmp" || true
+        printf '%s|%s\n' "$U" "$DESC" >> "${CFG_DIR}/users.conf.tmp"
+        mv "${CFG_DIR}/users.conf.tmp" "${CFG_DIR}/users.conf"
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    users_delete)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        U="$(safe_ident "$(get_post username)")"
+        [ -n "$U" ] && [ "$U" != "root" ] && [ "$U" != "admin" ] || send_err "400 Bad Request" "Invalid username"
+        deluser "$U" >/dev/null 2>&1 || true
+        /usr/sbin/nas200-smb deluser "$U"
+        grep -v "^${U}|" "${CFG_DIR}/users.conf" 2>/dev/null > "${CFG_DIR}/users.conf.tmp" || true
+        mv "${CFG_DIR}/users.conf.tmp" "${CFG_DIR}/users.conf"
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    admin_password)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        TARGET_ACCT="$(get_post target)"
+        NEW_PW="$(get_post password)"
+        [ "${#NEW_PW}" -ge 4 ] || send_err "400 Bad Request" "Password must be at least 4 characters"
+        if [ "$TARGET_ACCT" = "root" ]; then
+            printf 'root:%s\n' "$NEW_PW" | chpasswd >/dev/null 2>&1 || send_err "500 Internal Server Error" "Failed to update root password"
+        else
+            set_web_password "admin" "$NEW_PW"
+        fi
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    ssh_keys_save)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        KEYS="$(get_post keys)"
+        printf '%s\n' "$KEYS" > "${CFG_DIR}/ssh_authorized_keys"
+        mkdir -p "${CFG_DIR}/ssh" && chmod 0700 "${CFG_DIR}/ssh"
+        cp -f "${CFG_DIR}/ssh_authorized_keys" "${CFG_DIR}/ssh/authorized_keys"
+        chmod 0600 "${CFG_DIR}/ssh/authorized_keys"
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    shares_list)
+        SHARES="["
+        FIRST=1
+        if [ -f "${CFG_DIR}/shares.conf" ]; then
+            while IFS='|' read -r sname spath sdesc sguest sro srw; do
+                [ -z "$sname" ] && continue
+                [ "$FIRST" -eq 0 ] && SHARES="${SHARES},"
+                FIRST=0
+                SHARES="${SHARES}{\"name\":\"$(json_esc "$sname")\",\"path\":\"$(json_esc "$spath")\",\"description\":\"$(json_esc "$sdesc")\",\"guest\":$([ "${sguest:-0}" = "1" ] && echo true || echo false),\"ro_users\":\"$(json_esc "${sro:-}")\",\"rw_users\":\"$(json_esc "${srw:-}")\"}"
+            done < "${CFG_DIR}/shares.conf"
+        fi
+        SHARES="${SHARES}]"
+        VOLS="["
+        FIRST=1
+        for v in /mnt/volumes/*; do
+            [ -d "$v" ] && mountpoint -q "$v" 2>/dev/null || continue
+            [ "$FIRST" -eq 0 ] && VOLS="${VOLS},"
+            FIRST=0
+            VOLS="${VOLS}\"$(json_esc "$v")\""
+        done
+        VOLS="${VOLS}]"
+        send_json "200 OK" "{\"ok\":true,\"shares\":${SHARES},\"volumes\":${VOLS}}"
+        ;;
+
+    shares_save)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        SNAME="$(safe_ident "$(get_post name)")"
+        VOL="$(get_post volume)"
+        SDESC="$(safe_conf_val "$(get_post description)" | tr -d '|')"
+        SGUEST="$(get_post guest)"
+        SRO="$(safe_conf_val "$(get_post ro_users)" | tr -d '| ')"
+        SRW="$(safe_conf_val "$(get_post rw_users)" | tr -d '| ')"
+        [ -n "$SNAME" ] || send_err "400 Bad Request" "Share name required"
+        case "$VOL" in
+            /mnt/volumes/*) ;;
+            *) send_err "400 Bad Request" "Select a mounted storage volume" ;;
+        esac
+        SPATH="${VOL}/${SNAME}"
+        mkdir -p "$SPATH" && chmod 0775 "$SPATH"
+        grep -v "^${SNAME}|" "${CFG_DIR}/shares.conf" 2>/dev/null > "${CFG_DIR}/shares.conf.tmp" || true
+        printf '%s|%s|%s|%s|%s|%s\n' "$SNAME" "$SPATH" "$SDESC" "$([ "$SGUEST" = "1" ] && echo 1 || echo 0)" "$SRO" "$SRW" >> "${CFG_DIR}/shares.conf.tmp"
+        mv "${CFG_DIR}/shares.conf.tmp" "${CFG_DIR}/shares.conf"
+        /usr/sbin/nas200-storage sync-shares
+        /usr/sbin/nas200-smb reload
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    shares_delete)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        SNAME="$(safe_ident "$(get_post name)")"
+        [ -n "$SNAME" ] || send_err "400 Bad Request" "Share name required"
+        grep -v "^${SNAME}|" "${CFG_DIR}/shares.conf" 2>/dev/null > "${CFG_DIR}/shares.conf.tmp" || true
+        mv "${CFG_DIR}/shares.conf.tmp" "${CFG_DIR}/shares.conf"
+        /usr/sbin/nas200-storage sync-shares
+        /usr/sbin/nas200-smb reload
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    disks_info)
+        DISKS="["
+        FIRST=1
+        for d in $(/usr/sbin/nas200-storage list-sata 2>/dev/null); do
+            MODEL="$(cat "/sys/block/${d}/device/model" 2>/dev/null | tr -s ' ' || echo 'SATA Disk')"
+            SECT="$(cat "/sys/block/${d}/size" 2>/dev/null || echo 0)"
+            SIZE_MB=$((SECT / 2048))
+            HEALTH="$(smartctl -H "/dev/${d}" 2>/dev/null | awk -F: '/SMART overall-health/{gsub(/^ +/,"",$2); print $2; exit}')"
+            [ -z "$HEALTH" ] && HEALTH="N/A"
+            TEMP="$(smartctl -A "/dev/${d}" 2>/dev/null | awk '$2~/Temperature_Celsius|Airflow_Temperature/{print $10; exit}')"
+            [ -z "$TEMP" ] && TEMP="N/A"
+            PWR="$(hdparm -C "/dev/${d}" 2>/dev/null | awk -F: '/drive state/{gsub(/^ +/,"",$2); print $2; exit}')"
+            [ -z "$PWR" ] && PWR="active"
+            [ "$FIRST" -eq 0 ] && DISKS="${DISKS},"
+            FIRST=0
+            DISKS="${DISKS}{\"dev\":\"/dev/${d}\",\"model\":\"$(json_esc "$MODEL")\",\"size_mb\":${SIZE_MB},\"smart\":\"$(json_esc "$HEALTH")\",\"temp\":\"$(json_esc "$TEMP")\",\"state\":\"$(json_esc "$PWR")\"}"
+        done
+        DISKS="${DISKS}]"
+        RAID_TXT="$(cat /proc/mdstat 2>/dev/null || echo 'None')"
+        send_json "200 OK" "{\"ok\":true,\"disks\":${DISKS},\"raid\":\"$(json_esc "$RAID_TXT")\",\"standby_minutes\":${STANDBY_MINUTES:-15},\"fan_smart\":$([ "${FAN_SMART:-0}" = "1" ] && echo true || echo false),\"disk_full_threshold\":${DISK_FULL_THRESHOLD:-90}}"
+        ;;
+
+    disks_set_mode)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        MODE="$(safe_ident "$(get_post mode)")"
+        OUT="$(/usr/sbin/nas200-storage set-mode "$MODE" 2>&1)" || send_err "400 Bad Request" "$OUT"
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    disks_util)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        OP="$(safe_ident "$(get_post op)")"
+        case "$OP" in
+            fsck)
+                DEV="$(get_post device)"
+                case "$DEV" in /dev/sd*|/dev/md*) ;; *) send_err "400 Bad Request" "Invalid device" ;; esac
+                OUT="$(/usr/sbin/nas200-storage fsck "$DEV" 2>&1)"
+                send_json "200 OK" "{\"ok\":true,\"output\":\"$(json_esc "$OUT")\"}"
+                ;;
+            usb_eject)
+                SLOT="$(safe_ident "$(get_post slot)")"
+                /usr/sbin/nas200-usb eject "$SLOT"
+                send_json "200 OK" "{\"ok\":true}"
+                ;;
+            usb_format)
+                SLOT="$(safe_ident "$(get_post slot)")"
+                FS="$(safe_ident "$(get_post fstype)")"
+                OUT="$(/usr/sbin/nas200-storage format-usb "$SLOT" "$FS" 2>&1)" || send_err "400 Bad Request" "$OUT"
+                send_json "200 OK" "{\"ok\":true}"
+                ;;
+            fan_on)  /usr/bin/nas200-led fan_on;  send_json "200 OK" "{\"ok\":true}" ;;
+            fan_off) /usr/bin/nas200-led fan_off; send_json "200 OK" "{\"ok\":true}" ;;
+            save_power)
+                set_conf_key "STANDBY_MINUTES" "$(get_post standby_minutes)"
+                set_conf_key "FAN_SMART" "$(get_post fan_smart)"
+                set_conf_key "DISK_FULL_THRESHOLD" "$(get_post disk_full_threshold)"
+                /usr/sbin/nas200-storage spindown
+                /usr/sbin/nas200-cfg save
+                send_json "200 OK" "{\"ok\":true}"
+                ;;
+            *) send_err "400 Bad Request" "Unknown disk utility operation" ;;
+        esac
+        ;;
+
+    backups_list)
+        JOBS="["
+        FIRST=1
+        if [ -f "${CFG_DIR}/backups.conf" ]; then
+            while IFS='|' read -r bid bname bsched bsrc bdst ben; do
+                [ -z "$bid" ] && continue
+                [ "$FIRST" -eq 0 ] && JOBS="${JOBS},"
+                FIRST=0
+                JOBS="${JOBS}{\"id\":\"$(json_esc "$bid")\",\"name\":\"$(json_esc "$bname")\",\"schedule\":\"$(json_esc "$bsched")\",\"src\":\"$(json_esc "$bsrc")\",\"dst\":\"$(json_esc "$bdst")\",\"enabled\":$([ "${ben:-1}" = "1" ] && echo true || echo false)}"
+            done < "${CFG_DIR}/backups.conf"
+        fi
+        JOBS="${JOBS}]"
+        LOG="$(tail -n 40 /var/log/nas200-backup.log 2>/dev/null || true)"
+        send_json "200 OK" "{\"ok\":true,\"jobs\":${JOBS},\"log\":\"$(json_esc "$LOG")\"}"
+        ;;
+
+    backups_save)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        BID="$(date +%s)"
+        BNAME="$(safe_conf_val "$(get_post name)" | tr -d '|')"
+        BSCHED="$(safe_conf_val "$(get_post schedule)" | tr -d '|')"
+        BSRC="$(safe_conf_val "$(get_post src)" | tr -d '|')"
+        BDST="$(safe_conf_val "$(get_post dst)" | tr -d '|')"
+        [ -n "$BNAME" ] && [ -n "$BSRC" ] && [ -n "$BDST" ] || send_err "400 Bad Request" "Name, source, and destination required"
+        printf '%s|%s|%s|%s|%s|1\n' "$BID" "$BNAME" "$BSCHED" "$BSRC" "$BDST" >> "${CFG_DIR}/backups.conf"
+        /etc/init.d/S60cron restart
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true,\"id\":\"${BID}\"}"
+        ;;
+
+    backups_delete)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        BID="$(safe_ident "$(get_post id)")"
+        grep -v "^${BID}|" "${CFG_DIR}/backups.conf" 2>/dev/null > "${CFG_DIR}/backups.conf.tmp" || true
+        mv "${CFG_DIR}/backups.conf.tmp" "${CFG_DIR}/backups.conf"
+        /etc/init.d/S60cron restart
+        /usr/sbin/nas200-cfg save
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    backups_run)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        BID="$(safe_ident "$(get_post id)")"
+        if [ "$BID" = "onetouch" ]; then
+            /usr/sbin/nas200-backup onetouch >/dev/null 2>&1 &
+        else
+            /usr/sbin/nas200-backup run "$BID" >/dev/null 2>&1 &
+        fi
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    settings_get)
+        send_json "200 OK" "{\"ok\":true,\"settings\":{\"HOSTNAME\":\"$(json_esc "${HOSTNAME:-NAS200}")\",\"DESCRIPTION\":\"$(json_esc "${DESCRIPTION:-}")\",\"WORKGROUP\":\"$(json_esc "${WORKGROUP:-WORKGROUP}")\",\"NET_MODE\":\"$(json_esc "${NET_MODE:-dhcp}")\",\"IP_ADDR\":\"$(json_esc "${IP_ADDR:-192.168.1.200}")\",\"NETMASK\":\"$(json_esc "${NETMASK:-255.255.255.0}")\",\"GATEWAY\":\"$(json_esc "${GATEWAY:-192.168.1.1}")\",\"DNS1\":\"$(json_esc "${DNS1:-1.1.1.1}")\",\"DNS2\":\"$(json_esc "${DNS2:-8.8.8.8}")\",\"TIMEZONE\":\"$(json_esc "${TIMEZONE:-UTC0}")\",\"NTP_ENABLED\":\"$(json_esc "${NTP_ENABLED:-1}")\",\"NTP_SERVER\":\"$(json_esc "${NTP_SERVER:-pool.ntp.org}")\",\"SSH_ENABLED\":\"$(json_esc "${SSH_ENABLED:-1}")\",\"SSH_PORT\":\"$(json_esc "${SSH_PORT:-22}")\",\"SSH_PASSWORD_AUTH\":\"$(json_esc "${SSH_PASSWORD_AUTH:-1}")\",\"SMB_ENABLED\":\"$(json_esc "${SMB_ENABLED:-1}")\",\"HTTPS_REDIRECT\":\"$(json_esc "${HTTPS_REDIRECT:-1}")\",\"DDNS_ENABLED\":\"$(json_esc "${DDNS_ENABLED:-0}")\",\"DDNS_PROVIDER\":\"$(json_esc "${DDNS_PROVIDER:-duckdns}")\",\"DDNS_DOMAIN\":\"$(json_esc "${DDNS_DOMAIN:-}")\",\"DDNS_USER\":\"$(json_esc "${DDNS_USER:-}")\",\"DDNS_TOKEN\":\"$(json_esc "${DDNS_TOKEN:-}")\",\"DDNS_CUSTOM_URL\":\"$(json_esc "${DDNS_CUSTOM_URL:-}")\",\"SMTP_ENABLED\":\"$(json_esc "${SMTP_ENABLED:-0}")\",\"SMTP_HOST\":\"$(json_esc "${SMTP_HOST:-}")\",\"SMTP_PORT\":\"$(json_esc "${SMTP_PORT:-587}")\",\"SMTP_TLS\":\"$(json_esc "${SMTP_TLS:-starttls}")\",\"SMTP_USER\":\"$(json_esc "${SMTP_USER:-}")\",\"SMTP_FROM\":\"$(json_esc "${SMTP_FROM:-}")\",\"SMTP_TO\":\"$(json_esc "${SMTP_TO:-}")\"}}"
+        ;;
+
+    settings_save)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        read_post_body
+        for k in HOSTNAME DESCRIPTION WORKGROUP NET_MODE IP_ADDR NETMASK GATEWAY DNS1 DNS2 TIMEZONE NTP_ENABLED NTP_SERVER SSH_ENABLED SSH_PORT SSH_PASSWORD_AUTH SMB_ENABLED HTTPS_REDIRECT DDNS_ENABLED DDNS_PROVIDER DDNS_DOMAIN DDNS_USER DDNS_TOKEN DDNS_CUSTOM_URL SMTP_ENABLED SMTP_HOST SMTP_PORT SMTP_TLS SMTP_USER SMTP_FROM SMTP_TO; do
+            V="$(get_post "$k")"
+            # Only update if field was included in POST body
+            if printf '%s' "$POST_BODY" | tr '&' '\n' | grep -q "^${k}="; then
+                set_conf_key "$k" "$V"
+            fi
+        done
+        SMTP_PW="$(get_post SMTP_PASS)"
+        [ -n "$SMTP_PW" ] && set_conf_key "SMTP_PASS" "$SMTP_PW"
+        /usr/sbin/nas200-cfg save
+        # Reload affected services asynchronously so current HTTPS response completes
+        ( sleep 1; /etc/init.d/S10network restart; /etc/init.d/S30ssh restart; /etc/init.d/S40ksmbd restart; /etc/init.d/S55lighttpd restart ) >/dev/null 2>&1 &
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    ntp_sync)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        OUT="$(/usr/sbin/nas200-ntp sync 2>&1)" || send_err "500 Internal Server Error" "$OUT"
+        send_json "200 OK" "{\"ok\":true,\"date\":\"$(json_esc "$(date '+%Y-%m-%d %H:%M:%S %Z')")\"}"
+        ;;
+
+    ddns_update)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        /usr/sbin/nas200-ddns update || true
+        ST="$(cat /var/run/nas200-ddns.status 2>/dev/null || echo 'Unknown')"
+        send_json "200 OK" "{\"ok\":true,\"status\":\"$(json_esc "$ST")\"}"
+        ;;
+
+    smtp_test)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        if /usr/sbin/nas200-mail test; then
+            send_json "200 OK" "{\"ok\":true}"
+        else
+            send_err "500 Internal Server Error" "SMTP test failed (check logs)"
+        fi
+        ;;
+
+    logs)
+        LOG="$(tail -n 120 /var/log/messages 2>/dev/null || dmesg | tail -n 80)"
+        send_json "200 OK" "{\"ok\":true,\"logs\":\"$(json_esc "$LOG")\"}"
+        ;;
+
+    cfg_backup)
+        TMP_B="/tmp/nas200-config-backup.tar.gz"
+        /usr/sbin/nas200-cfg backup "$TMP_B"
+        printf 'Status: 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename="nas200-config-backup.tar.gz"\r\nContent-Length: %s\r\n\r\n' "$(wc -c < "$TMP_B" | tr -d ' ')"
+        cat "$TMP_B"
+        rm -f "$TMP_B"
+        exit 0
+        ;;
+
+    cfg_restore)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        TMP_R="/tmp/nas200-config-restore.$$.tar.gz"
+        cat > "$TMP_R"
+        if /usr/sbin/nas200-cfg restore "$TMP_R"; then
+            rm -f "$TMP_R"
+            ( sleep 2; /sbin/reboot ) >/dev/null 2>&1 &
+            send_json "200 OK" "{\"ok\":true,\"message\":\"Configuration restored. Rebooting...\"}"
+        else
+            rm -f "$TMP_R"
+            send_err "400 Bad Request" "Invalid configuration backup file"
+        fi
+        ;;
+
+    firmware_upgrade)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        TMP_FW="/tmp/nas200-firmware-upload.bin"
+        rm -f "$TMP_FW"
+        cat > "$TMP_FW"
+        OUT="$(/usr/sbin/nas200-upgrade "$TMP_FW" 2>&1)" || { rm -f "$TMP_FW"; send_err "400 Bad Request" "$OUT"; }
+        rm -f "$TMP_FW"
+        send_json "200 OK" "{\"ok\":true,\"message\":\"$(json_esc "$OUT")\"}"
+        ;;
+
+    factory_reset)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        /usr/sbin/nas200-cfg reset
+        ( sleep 2; /sbin/reboot ) >/dev/null 2>&1 &
+        send_json "200 OK" "{\"ok\":true,\"message\":\"Factory defaults restored. Rebooting...\"}"
+        ;;
+
+    reboot)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        ( sleep 2; /sbin/reboot ) >/dev/null 2>&1 &
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    poweroff)
+        [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        ( sleep 2; /sbin/poweroff ) >/dev/null 2>&1 &
+        send_json "200 OK" "{\"ok\":true}"
+        ;;
+
+    *)
+        send_err "404 Not Found" "Unknown action: ${ACTION}"
+        ;;
+esac

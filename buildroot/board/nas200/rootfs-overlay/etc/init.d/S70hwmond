@@ -1,0 +1,13 @@
+#!/bin/sh
+# S70hwmond: start button monitor, mark system ready, play startup ready chime
+case "$1" in
+    start)
+        /usr/sbin/nas200-hwmond &
+        /usr/bin/nas200-led ready 2>/dev/null || true
+        /usr/bin/nas200-led beep2 2>/dev/null || true
+        logger -t nas200 "NAS200 Basic boot complete"
+        ;;
+    stop)
+        killall nas200-hwmond 2>/dev/null || true
+        ;;
+esac

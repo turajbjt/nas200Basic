@@ -1,0 +1,225 @@
+#!/bin/sh
+# nas200-cfg - Persistent configuration store backed by mtd2 (128 KiB NOR flash).
+#
+# Binary layout on /dev/mtd2:
+#   Bytes 0..3   : ASCII magic "N2BC"
+#   Bytes 4..7   : Unsigned 32-bit big-endian payload length
+#   Bytes 8..15  : 8-char ASCII hex cksum/md5-prefix of payload
+#   Bytes 16..   : gzip-compressed tar archive of /var/nas200/cfg/
+#
+# On systems without /dev/mtd2 (e.g. QEMU without NOR flash), falls back cleanly
+# to /tmp/nas200-mtd2.bin so all configuration APIs remain 100% testable.
+
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+MTD_DEV="/dev/mtd2"
+FALLBACK_IMG="/tmp/nas200-mtd2.bin"
+MAX_PAYLOAD=122880  # 120 KiB safety margin inside 128 KiB mtd2
+
+log() { logger -t nas200-cfg "$*" 2>/dev/null || echo "nas200-cfg: $*"; }
+
+init_defaults() {
+    mkdir -p "${CFG_DIR}/auth" "${CFG_DIR}/ssl" "${CFG_DIR}/dropbear" "${CFG_DIR}/ksmbd"
+
+    cat > "${CFG_DIR}/system.conf" <<'EOF'
+HOSTNAME="NAS200"
+DESCRIPTION="Linksys NAS200 Storage"
+WORKGROUP="WORKGROUP"
+NET_MODE="dhcp"
+IP_ADDR="192.168.1.200"
+NETMASK="255.255.255.0"
+GATEWAY="192.168.1.1"
+DNS1="1.1.1.1"
+DNS2="8.8.8.8"
+TIMEZONE="UTC0"
+NTP_ENABLED="1"
+NTP_SERVER="pool.ntp.org"
+SSH_ENABLED="1"
+SSH_PORT="22"
+SSH_PASSWORD_AUTH="1"
+SMB_ENABLED="1"
+HTTPS_REDIRECT="1"
+STANDBY_MINUTES="15"
+FAN_SMART="0"
+DISK_FULL_THRESHOLD="90"
+DDNS_ENABLED="0"
+DDNS_PROVIDER="duckdns"
+DDNS_DOMAIN=""
+DDNS_USER=""
+DDNS_TOKEN=""
+DDNS_CUSTOM_URL=""
+SMTP_ENABLED="0"
+SMTP_HOST=""
+SMTP_PORT="587"
+SMTP_TLS="starttls"
+SMTP_USER=""
+SMTP_PASS=""
+SMTP_FROM=""
+SMTP_TO=""
+MEDIA_ENABLED="1"
+MEDIA_NAME="NAS200 Media"
+MEDIA_DIRS="/mnt/shares"
+EOF
+
+    # Default users/shares metadata
+    : > "${CFG_DIR}/shares.conf"
+    : > "${CFG_DIR}/users.conf"
+    : > "${CFG_DIR}/backups.conf"
+    : > "${CFG_DIR}/downloads.conf"
+    : > "${CFG_DIR}/ssh_authorized_keys"
+
+    # Default web admin password hash (admin:nas200) using SHA-256 salted format
+    # Stored as user:salt:sha256(salt:pass)
+    SALT="nas200init"
+    HASH="$(printf '%s:%s' "$SALT" "nas200" | sha256sum | awk '{print $1}')"
+    printf 'admin:%s:%s\n' "$SALT" "$HASH" > "${CFG_DIR}/webpasswd"
+    chmod 0600 "${CFG_DIR}/webpasswd"
+
+    # Seed auth files from SquashFS defaults
+    cp -f /etc/passwd "${CFG_DIR}/auth/passwd"
+    cp -f /etc/shadow "${CFG_DIR}/auth/shadow"
+    cp -f /etc/group  "${CFG_DIR}/auth/group"
+    chmod 0600 "${CFG_DIR}/auth/shadow"
+}
+
+sync_auth_to_etc() {
+    # Bind-mount writable auth files over SquashFS /etc/passwd,shadow,group
+    for f in passwd shadow group; do
+        if [ -f "${CFG_DIR}/auth/${f}" ]; then
+            mountpoint -q "/etc/${f}" 2>/dev/null || mount --bind "${CFG_DIR}/auth/${f}" "/etc/${f}" 2>/dev/null || true
+        fi
+    done
+}
+
+read_blob() {
+    SRC="$1"
+    MAGIC="$(dd if="$SRC" bs=1 count=4 2>/dev/null || true)"
+    [ "$MAGIC" = "N2BC" ] || return 1
+
+    LEN_HEX="$(dd if="$SRC" bs=1 skip=4 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    LEN="$(printf '%d' "0x${LEN_HEX}" 2>/dev/null || echo 0)"
+    [ "$LEN" -gt 16 ] && [ "$LEN" -le "$MAX_PAYLOAD" ] || return 1
+
+    STORED_HASH="$(dd if="$SRC" bs=1 skip=8 count=8 2>/dev/null || true)"
+    TMP_TGZ="/tmp/.cfg_load.$$.tgz"
+    dd if="$SRC" bs=1 skip=16 count="$LEN" of="$TMP_TGZ" 2>/dev/null || { rm -f "$TMP_TGZ"; return 1; }
+    CALC_HASH="$(md5sum "$TMP_TGZ" | awk '{print substr($1,1,8)}')"
+    if [ "$STORED_HASH" != "$CALC_HASH" ]; then
+        rm -f "$TMP_TGZ"
+        log "Config checksum mismatch (stored=$STORED_HASH calc=$CALC_HASH)"
+        return 1
+    fi
+
+    rm -rf "${CFG_DIR}"
+    mkdir -p "${CFG_DIR}"
+    if ! tar -xzf "$TMP_TGZ" -C "${CFG_DIR}" 2>/dev/null; then
+        rm -f "$TMP_TGZ"
+        return 1
+    fi
+    rm -f "$TMP_TGZ"
+    return 0
+}
+
+cmd_load() {
+    mkdir -p /var/nas200
+    LOADED=0
+    if [ -c "$MTD_DEV" ]; then
+        if read_blob "$MTD_DEV"; then
+            LOADED=1
+            log "Loaded persistent config from ${MTD_DEV}"
+        fi
+    elif [ -f "$FALLBACK_IMG" ]; then
+        if read_blob "$FALLBACK_IMG"; then
+            LOADED=1
+            log "Loaded persistent config from ${FALLBACK_IMG}"
+        fi
+    fi
+
+    if [ "$LOADED" -eq 0 ]; then
+        log "No valid saved config found; initializing factory defaults"
+        init_defaults
+    fi
+    sync_auth_to_etc
+}
+
+cmd_save() {
+    mkdir -p "${CFG_DIR}/auth"
+    # Snapshot current auth files
+    cp -f /etc/passwd "${CFG_DIR}/auth/passwd" 2>/dev/null || true
+    cp -f /etc/shadow "${CFG_DIR}/auth/shadow" 2>/dev/null || true
+    cp -f /etc/group  "${CFG_DIR}/auth/group"  2>/dev/null || true
+
+    TMP_TGZ="/tmp/.cfg_save.$$.tgz"
+    TMP_BLOB="/tmp/.cfg_save.$$.bin"
+    tar -czf "$TMP_TGZ" -C "${CFG_DIR}" .
+    LEN="$(wc -c < "$TMP_TGZ" | tr -d ' ')"
+    if [ "$LEN" -gt "$MAX_PAYLOAD" ]; then
+        rm -f "$TMP_TGZ"
+        log "ERROR: config archive too large (${LEN} > ${MAX_PAYLOAD} bytes)"
+        return 1
+    fi
+
+    HASH8="$(md5sum "$TMP_TGZ" | awk '{print substr($1,1,8)}')"
+    # Write 4-byte magic + 4-byte big-endian length + 8-byte md5 prefix + payload
+    B1=$(( (LEN >> 24) & 255 ))
+    B2=$(( (LEN >> 16) & 255 ))
+    B3=$(( (LEN >> 8) & 255 ))
+    B4=$(( LEN & 255 ))
+    printf 'N2BC' > "$TMP_BLOB"
+    printf "\\$(printf '%03o' "$B1")\\$(printf '%03o' "$B2")\\$(printf '%03o' "$B3")\\$(printf '%03o' "$B4")" >> "$TMP_BLOB"
+    printf '%s' "$HASH8" >> "$TMP_BLOB"
+    cat "$TMP_TGZ" >> "$TMP_BLOB"
+    rm -f "$TMP_TGZ"
+
+    if [ -c "$MTD_DEV" ] && command -v flash_erase >/dev/null 2>&1; then
+        flash_erase "$MTD_DEV" 0 0 >/dev/null 2>&1
+        dd if="$TMP_BLOB" of="$MTD_DEV" bs=4096 conv=sync 2>/dev/null
+        log "Saved persistent config to ${MTD_DEV} (${LEN} bytes)"
+    else
+        cp -f "$TMP_BLOB" "$FALLBACK_IMG"
+        log "Saved persistent config to ${FALLBACK_IMG} (${LEN} bytes)"
+    fi
+    rm -f "$TMP_BLOB"
+}
+
+cmd_reset() {
+    if [ -c "$MTD_DEV" ] && command -v flash_erase >/dev/null 2>&1; then
+        flash_erase "$MTD_DEV" 0 0 >/dev/null 2>&1
+    fi
+    rm -f "$FALLBACK_IMG"
+    init_defaults
+    cmd_save
+    log "Factory defaults restored"
+}
+
+cmd_backup() {
+    OUT="${1:?Usage: nas200-cfg backup <output.tar.gz>}"
+    tar -czf "$OUT" -C "${CFG_DIR}" .
+}
+
+cmd_restore() {
+    IN="${1:?Usage: nas200-cfg restore <input.tar.gz>}"
+    TMP_CHK="/tmp/.cfg_chk.$$"
+    mkdir -p "$TMP_CHK"
+    if ! tar -xzf "$IN" -C "$TMP_CHK" 2>/dev/null || [ ! -f "${TMP_CHK}/system.conf" ]; then
+        rm -rf "$TMP_CHK"
+        echo "Invalid configuration archive" >&2
+        return 1
+    fi
+    rm -rf "${CFG_DIR}"
+    mv "$TMP_CHK" "${CFG_DIR}"
+    cmd_save
+}
+
+case "${1:-}" in
+    load)    cmd_load ;;
+    save)    cmd_save ;;
+    reset)   cmd_reset ;;
+    backup)  shift; cmd_backup "$@" ;;
+    restore) shift; cmd_restore "$@" ;;
+    *)
+        echo "Usage: nas200-cfg {load|save|reset|backup <file>|restore <file>}" >&2
+        exit 1
+        ;;
+esac

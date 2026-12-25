@@ -1,0 +1,269 @@
+#!/bin/sh
+# nas200-storage - SATA, MD RAID (Linear/RAID-0/RAID-1), ext4/XFS/USB storage manager
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+VOL_ROOT="/mnt/volumes"
+SHARE_ROOT="/mnt/shares"
+USB_ROOT="/mnt/usb"
+
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+log() { logger -t nas200-storage "$*" 2>/dev/null || echo "nas200-storage: $*"; }
+
+is_usb_disk() {
+    DEV="$1"
+    REAL="$(readlink -f "/sys/block/${DEV}" 2>/dev/null || true)"
+    case "$REAL" in
+        */usb*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+list_sata_disks() {
+    for b in /sys/block/sd*; do
+        [ -d "$b" ] || continue
+        D="$(basename "$b")"
+        is_usb_disk "$D" && continue
+        echo "$D"
+    done
+}
+
+mount_fs() {
+    DEV="$1"
+    MNT="$2"
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && return 0
+
+    FSTYPE="$(blkid -o value -s TYPE "$DEV" 2>/dev/null || true)"
+    case "$FSTYPE" in
+        ext4|ext3|ext2)
+            modprobe ext4 2>/dev/null || true
+            mount -t ext4 -o noatime "$DEV" "$MNT" 2>/dev/null && return 0
+            ;;
+        xfs)
+            modprobe xfs 2>/dev/null || true
+            mount -t xfs -o noatime "$DEV" "$MNT" 2>/dev/null && return 0
+            ;;
+        vfat|fat*)
+            modprobe vfat 2>/dev/null || true
+            mount -t vfat -o utf8,umask=000 "$DEV" "$MNT" 2>/dev/null && return 0
+            ;;
+        exfat)
+            modprobe exfat 2>/dev/null || true
+            mount -t exfat -o umask=000 "$DEV" "$MNT" 2>/dev/null && return 0
+            ;;
+        *)
+            mount -o noatime "$DEV" "$MNT" 2>/dev/null && return 0
+            ;;
+    esac
+    return 1
+}
+
+sync_shares() {
+    mkdir -p "$SHARE_ROOT"
+    rm -f "${SHARE_ROOT}"/* 2>/dev/null || true
+
+    # Auto-create default "Public" share on the first mounted volume if shares.conf is empty
+    FIRST_VOL=""
+    for v in "${VOL_ROOT}"/*; do
+        [ -d "$v" ] && mountpoint -q "$v" && { FIRST_VOL="$v"; break; }
+    done
+
+    if [ -n "$FIRST_VOL" ]; then
+        mkdir -p "${FIRST_VOL}/Public" "${FIRST_VOL}/.nas200_uploads"
+        chmod 0777 "${FIRST_VOL}/Public" "${FIRST_VOL}/.nas200_uploads" 2>/dev/null || true
+        # Point lighttpd large upload staging onto SATA volume if available
+        rm -rf /var/nas200/uploads 2>/dev/null || true
+        ln -s "${FIRST_VOL}/.nas200_uploads" /var/nas200/uploads
+
+        if [ ! -s "${CFG_DIR}/shares.conf" ]; then
+            echo "Public|${FIRST_VOL}/Public|Default public share|1||" > "${CFG_DIR}/shares.conf"
+        fi
+    fi
+
+    if [ -f "${CFG_DIR}/shares.conf" ]; then
+        while IFS='|' read -r sname spath sdesc sguest sro srw; do
+            [ -z "$sname" ] && continue
+            [ -z "$spath" ] && continue
+            mkdir -p "$spath" 2>/dev/null || true
+            ln -sfn "$spath" "${SHARE_ROOT}/${sname}"
+        done < "${CFG_DIR}/shares.conf"
+    fi
+
+    # Expose mounted USB ports under /mnt/shares/USB1, USB2
+    for n in 1 2; do
+        if mountpoint -q "${USB_ROOT}/usb${n}" 2>/dev/null; then
+            ln -sfn "${USB_ROOT}/usb${n}" "${SHARE_ROOT}/USB${n}"
+        fi
+    done
+}
+
+apply_spindown() {
+    MINS="${STANDBY_MINUTES:-15}"
+    # hdparm -S encoding: 1..240 => value * 5 seconds (max 20 min); 241..251 => (val-240)*30 min
+    if [ "$MINS" -le 0 ] 2>/dev/null; then
+        VAL=0
+    elif [ "$MINS" -le 20 ] 2>/dev/null; then
+        VAL=$(( MINS * 12 ))
+    else
+        VAL=$(( 240 + (MINS / 30) ))
+        [ "$VAL" -gt 251 ] && VAL=251
+    fi
+    for d in $(list_sata_disks); do
+        hdparm -S "$VAL" "/dev/${d}" >/dev/null 2>&1 || true
+    done
+}
+
+cmd_mount_all() {
+    mkdir -p "$VOL_ROOT" "$USB_ROOT" "$SHARE_ROOT"
+
+    # Load MD modules if present and assemble any existing RAID/Linear arrays
+    modprobe raid0 2>/dev/null || true
+    modprobe raid1 2>/dev/null || true
+    modprobe linear 2>/dev/null || true
+    mdadm --assemble --scan >/dev/null 2>&1 || true
+
+    # Mount assembled MD arrays first
+    for md in /dev/md[0-9]*; do
+        [ -b "$md" ] || continue
+        MNAME="$(basename "$md")"
+        if mount_fs "$md" "${VOL_ROOT}/${MNAME}"; then
+            log "Mounted RAID volume ${md} -> ${VOL_ROOT}/${MNAME}"
+        fi
+    done
+
+    # Mount standalone SATA disks (skip disks that are members of an active MD array)
+    IDX=1
+    for d in $(list_sata_disks); do
+        if grep -q "${d}" /proc/mdstat 2>/dev/null; then
+            IDX=$((IDX + 1))
+            continue
+        fi
+        # Stock NAS200 used partition 2 for data (partition 1 was conf); modern uses partition 1 or whole disk
+        MOUNTED=0
+        for cand in "/dev/${d}2" "/dev/${d}1" "/dev/${d}"; do
+            [ -b "$cand" ] || continue
+            FST="$(blkid -o value -s TYPE "$cand" 2>/dev/null || true)"
+            [ -n "$FST" ] || continue
+            [ "$FST" = "squashfs" ] && continue
+            [ "$FST" = "linux_raid_member" ] && continue
+            [ "$FST" = "swap" ] && continue
+            if mount_fs "$cand" "${VOL_ROOT}/disk${IDX}"; then
+                log "Mounted SATA ${cand} (${FST}) -> ${VOL_ROOT}/disk${IDX}"
+                MOUNTED=1
+                break
+            fi
+        done
+        IDX=$((IDX + 1))
+    done
+
+    # Mount any already-connected USB drives
+    /usr/sbin/nas200-usb scan 2>/dev/null || true
+
+    sync_shares
+    apply_spindown
+}
+
+cmd_umount_all() {
+    sync
+    for m in "${VOL_ROOT}"/* "${USB_ROOT}"/*; do
+        [ -d "$m" ] || continue
+        mountpoint -q "$m" && umount "$m" 2>/dev/null || true
+    done
+    mdadm --stop --scan >/dev/null 2>&1 || true
+}
+
+cmd_configure_mode() {
+    # mode: separate | linear | raid1 | raid0
+    MODE="${1:?Usage: nas200-storage set-mode <separate|linear|raid1|raid0>}"
+    DISKS="$(list_sata_disks)"
+    COUNT="$(echo "$DISKS" | wc -w | tr -d ' ')"
+    D1="$(echo "$DISKS" | awk '{print $1}')"
+    D2="$(echo "$DISKS" | awk '{print $2}')"
+
+    [ "$COUNT" -ge 1 ] || { echo "No SATA disks detected" >&2; exit 1; }
+    if [ "$MODE" != "separate" ] && [ "$COUNT" -lt 2 ]; then
+        echo "Mode '${MODE}' requires 2 SATA disks (found ${COUNT})" >&2
+        exit 1
+    fi
+
+    log "Reconfiguring disks to mode=${MODE} (disks: ${DISKS})"
+    /etc/init.d/S40ksmbd stop 2>/dev/null || true
+    cmd_umount_all
+
+    # Wipe old signatures and create clean GPT partition spanning each disk
+    for d in $DISKS; do
+        mdadm --zero-superblock "/dev/${d}" "/dev/${d}1" "/dev/${d}2" >/dev/null 2>&1 || true
+        dd if=/dev/zero of="/dev/${d}" bs=1M count=2 >/dev/null 2>&1 || true
+        printf 'label: gpt\n,,L\n' | sfdisk "/dev/${d}" >/dev/null 2>&1
+        sleep 1
+    done
+    mdev -s
+
+    case "$MODE" in
+        separate)
+            for d in $DISKS; do
+                mkfs.ext4 -F -m 1 -L "NAS200_${d}" "/dev/${d}1" >/dev/null 2>&1
+            done
+            ;;
+        linear|raid0|raid1)
+            modprobe "$MODE" 2>/dev/null || true
+            mdadm --create /dev/md0 --run --force --level="$MODE" --raid-devices=2 "/dev/${D1}1" "/dev/${D2}1" >/dev/null 2>&1
+            mkfs.ext4 -F -m 1 -L "NAS200_${MODE}" /dev/md0 >/dev/null 2>&1
+            ;;
+        *)
+            echo "Unknown mode: ${MODE}" >&2
+            exit 1
+            ;;
+    esac
+
+    cmd_mount_all
+    /etc/init.d/S40ksmbd start 2>/dev/null || true
+    log "Disk configuration '${MODE}' complete"
+}
+
+cmd_fsck() {
+    TARGET="${1:?Usage: nas200-storage fsck <device>}"
+    [ -b "$TARGET" ] || { echo "Device not found: $TARGET" >&2; exit 1; }
+    FST="$(blkid -o value -s TYPE "$TARGET" 2>/dev/null || true)"
+    MNT="$(awk -v d="$TARGET" '$1==d {print $2; exit}' /proc/mounts)"
+    [ -n "$MNT" ] && umount "$MNT" 2>/dev/null || true
+    case "$FST" in
+        ext4|ext3|ext2) e2fsck -p "$TARGET" || true ;;
+        vfat|fat*)      fsck.fat -a "$TARGET" || true ;;
+        *)              echo "Filesystem check not available for ${FST:-unknown}" ;;
+    esac
+    [ -n "$MNT" ] && mount_fs "$TARGET" "$MNT" || true
+}
+
+cmd_format_usb() {
+    SLOT="${1:?Usage: nas200-storage format-usb <1|2> <ext4|vfat>}"
+    FS="${2:-ext4}"
+    MNT="${USB_ROOT}/usb${SLOT}"
+    DEV="$(awk -v m="$MNT" '$2==m {print $1; exit}' /proc/mounts)"
+    [ -b "$DEV" ] || { echo "No USB drive mounted in port ${SLOT}" >&2; exit 1; }
+    umount "$MNT"
+    case "$FS" in
+        ext4) mkfs.ext4 -F -m 0 -L "NAS200_USB${SLOT}" "$DEV" ;;
+        vfat) mkfs.vfat -F 32 -n "NAS200USB${SLOT}" "$DEV" ;;
+        *) echo "Unsupported filesystem: $FS" >&2; exit 1 ;;
+    esac
+    mount_fs "$DEV" "$MNT"
+    sync_shares
+}
+
+case "${1:-}" in
+    mount-all)   cmd_mount_all ;;
+    umount-all)  cmd_umount_all ;;
+    sync-shares) sync_shares ;;
+    spindown)    apply_spindown ;;
+    set-mode)    shift; cmd_configure_mode "$@" ;;
+    fsck)        shift; cmd_fsck "$@" ;;
+    format-usb)  shift; cmd_format_usb "$@" ;;
+    list-sata)   list_sata_disks ;;
+    *)
+        echo "Usage: nas200-storage {mount-all|umount-all|sync-shares|spindown|set-mode|fsck|format-usb|list-sata}" >&2
+        exit 1
+        ;;
+esac

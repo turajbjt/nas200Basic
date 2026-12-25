@@ -1,0 +1,29 @@
+From: NAS200 Basic Firmware <nas200basic@localhost>
+Subject: [PATCH] mod_mbedtls: initialize mbedTLS RNG before parsing PEM private keys
+
+In mbedTLS 3.x (when MBEDTLS_USE_PSA_CRYPTO is disabled), mbedtls_pk_parse_key()
+uses the provided ctr_drbg RNG context while validating EC private keys.
+mod_mbedtls_set_defaults() parsed ssl.pemfile/ssl.privkey before calling
+mod_mbedtls_set_defaults_sockets() -> mod_mbedtls_init_once_mbedtls(), leaving
+p->ctr_drbg.f_entropy NULL and crashing with SIGSEGV at ip=0.
+
+Initialize mbedTLS once before calling network_mbedtls_load_pemfile().
+---
+ src/mod_mbedtls.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/mod_mbedtls.c b/src/mod_mbedtls.c
+index 1111111..2222222 100644
+--- a/src/mod_mbedtls.c
++++ b/src/mod_mbedtls.c
+@@ -2193,6 +2193,8 @@ SETDEFAULTS_FUNC(mod_mbedtls_set_defaults)
+         }
+ 
+         if (pemfile) {
++            if (!mod_mbedtls_init_once_mbedtls(srv))
++                return HANDLER_ERROR;
+             if (NULL == privkey) privkey = pemfile;
+             pemfile->v.v =
+               network_mbedtls_load_pemfile(srv, pemfile->v.b, privkey->v.b);
+-- 
+2.39.0

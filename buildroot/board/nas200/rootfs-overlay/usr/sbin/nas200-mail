@@ -1,0 +1,59 @@
+#!/bin/sh
+# nas200-mail - Modern TLS SMTP alert sender powered by curl + mbedTLS
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+send_mail() {
+    SUBJ="${1:?Subject required}"
+    BODY="${2:?Body required}"
+    FORCE="${3:-0}"
+
+    if [ "$FORCE" != "1" ] && [ "${SMTP_ENABLED:-0}" != "1" ]; then
+        return 0
+    fi
+    [ -n "${SMTP_HOST:-}" ] && [ -n "${SMTP_TO:-}" ] || { echo "SMTP host or recipient not configured" >&2; return 1; }
+
+    FROM="${SMTP_FROM:-${SMTP_USER:-nas200@localhost}}"
+    PORT="${SMTP_PORT:-587}"
+    case "${SMTP_TLS:-starttls}" in
+        smtps)    PROTO="smtps"; TLS_OPT="" ;;
+        starttls) PROTO="smtp";  TLS_OPT="--ssl-reqd" ;;
+        *)        PROTO="smtp";  TLS_OPT="" ;;
+    esac
+
+    TMP_MSG="/tmp/.mail.$$.txt"
+    cat > "$TMP_MSG" <<EOF
+From: ${FROM}
+To: ${SMTP_TO}
+Subject: [${HOSTNAME:-NAS200}] ${SUBJ}
+Date: $(date -R 2>/dev/null || date)
+
+${BODY}
+EOF
+
+    AUTH_ARGS=""
+    if [ -n "${SMTP_USER:-}" ]; then
+        AUTH_ARGS="-u ${SMTP_USER}:${SMTP_PASS:-}"
+    fi
+
+    # shellcheck disable=SC2086
+    if curl -fsS --max-time 20 ${TLS_OPT} --url "${PROTO}://${SMTP_HOST}:${PORT}" \
+            --mail-from "${FROM}" --mail-rcpt "${SMTP_TO}" \
+            ${AUTH_ARGS} --upload-file "$TMP_MSG" >/dev/null 2>&1; then
+        rm -f "$TMP_MSG"
+        logger -t nas200-mail "Sent alert: ${SUBJ}"
+        return 0
+    else
+        rm -f "$TMP_MSG"
+        logger -t nas200-mail "Failed to send alert: ${SUBJ}"
+        return 1
+    fi
+}
+
+case "${1:-}" in
+    send) shift; send_mail "$1" "$2" 0 ;;
+    test) send_mail "Test Alert" "This is a test email from ${HOSTNAME:-NAS200} (NAS200 Basic Firmware)." 1 ;;
+    *)    echo "Usage: nas200-mail {send <subj> <body>|test}" >&2; exit 1 ;;
+esac

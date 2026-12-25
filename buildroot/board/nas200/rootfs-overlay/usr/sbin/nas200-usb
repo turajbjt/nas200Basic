@@ -1,0 +1,97 @@
+#!/bin/sh
+# nas200-usb - USB 1 & USB 2 hotplug automount, scan, and safe eject
+set -eu
+
+USB_ROOT="/mnt/usb"
+log() { logger -t nas200-usb "$*" 2>/dev/null || echo "nas200-usb: $*"; }
+
+is_usb_part() {
+    P="$1"
+    BASE="$(echo "$P" | sed 's/[0-9]*$//')"
+    REAL="$(readlink -f "/sys/block/${BASE}" 2>/dev/null || true)"
+    case "$REAL" in
+        */usb*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+mount_usb_part() {
+    DEV="/dev/$1"
+    [ -b "$DEV" ] || return 0
+    grep -q "^${DEV} " /proc/mounts && return 0
+
+    SLOT=""
+    for n in 1 2; do
+        if ! mountpoint -q "${USB_ROOT}/usb${n}" 2>/dev/null; then
+            SLOT="$n"
+            break
+        fi
+    done
+    [ -n "$SLOT" ] || return 0
+
+    MNT="${USB_ROOT}/usb${SLOT}"
+    mkdir -p "$MNT"
+    FST="$(blkid -o value -s TYPE "$DEV" 2>/dev/null || true)"
+    OK=0
+    case "$FST" in
+        ext4|ext3|ext2) mount -t ext4 -o noatime "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        vfat|fat*)      mount -t vfat -o utf8,umask=000 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        exfat)          modprobe exfat 2>/dev/null || true; mount -t exfat -o umask=000 "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+        xfs)            modprobe xfs 2>/dev/null || true; mount -t xfs -o noatime "$DEV" "$MNT" 2>/dev/null && OK=1 ;;
+    esac
+    if [ "$OK" -eq 1 ]; then
+        /usr/bin/nas200-led "usb${SLOT}_on" 2>/dev/null || true
+        /usr/bin/nas200-led beep1 2>/dev/null || true
+        /usr/sbin/nas200-storage sync-shares 2>/dev/null || true
+        /usr/sbin/nas200-smb reload 2>/dev/null || true
+        log "Mounted USB ${DEV} (${FST}) on Port ${SLOT}"
+    fi
+}
+
+cmd_hotplug() {
+    [ -n "${MDEV:-}" ] || exit 0
+    is_usb_part "$MDEV" || exit 0
+    if [ "${ACTION:-add}" = "remove" ]; then
+        for n in 1 2; do
+            if grep -q "^/dev/${MDEV} " /proc/mounts 2>/dev/null; then
+                umount -l "${USB_ROOT}/usb${n}" 2>/dev/null || true
+                /usr/bin/nas200-led "usb${n}_off" 2>/dev/null || true
+                /usr/sbin/nas200-storage sync-shares 2>/dev/null || true
+                /usr/sbin/nas200-smb reload 2>/dev/null || true
+                log "USB Port ${n} (/dev/${MDEV}) removed"
+            fi
+        done
+    else
+        mount_usb_part "$MDEV"
+    fi
+}
+
+cmd_scan() {
+    for p in /dev/sd[a-z][0-9]*; do
+        [ -b "$p" ] || continue
+        B="$(basename "$p")"
+        is_usb_part "$B" && mount_usb_part "$B"
+    done
+}
+
+cmd_eject() {
+    SLOT="${1:?Usage: nas200-usb eject <1|2>}"
+    MNT="${USB_ROOT}/usb${SLOT}"
+    if mountpoint -q "$MNT" 2>/dev/null; then
+        sync
+        if umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null; then
+            /usr/bin/nas200-led "usb${SLOT}_off" 2>/dev/null || true
+            /usr/bin/nas200-led beep1 2>/dev/null || true
+            /usr/sbin/nas200-storage sync-shares 2>/dev/null || true
+            /usr/sbin/nas200-smb reload 2>/dev/null || true
+            log "Safely ejected USB Port ${SLOT}"
+        fi
+    fi
+}
+
+case "${1:-}" in
+    hotplug) cmd_hotplug ;;
+    scan)    cmd_scan ;;
+    eject)   shift; cmd_eject "$@" ;;
+    *)       echo "Usage: nas200-usb {hotplug|scan|eject <1|2>}" >&2; exit 1 ;;
+esac

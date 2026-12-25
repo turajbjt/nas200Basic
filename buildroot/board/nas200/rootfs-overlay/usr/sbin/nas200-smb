@@ -1,0 +1,119 @@
+#!/bin/sh
+# nas200-smb - Kernel ksmbd (modern SMB2/SMB3) configuration & service controller
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+RUN_DIR="/var/nas200/ksmbd"
+CONF="${RUN_DIR}/ksmbd.conf"
+PWDDB="${CFG_DIR}/ksmbd/ksmbdpwd.db"
+
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+log() { logger -t nas200-smb "$*" 2>/dev/null || echo "nas200-smb: $*"; }
+
+gen_conf() {
+    mkdir -p "$RUN_DIR" "${CFG_DIR}/ksmbd"
+    [ -f "$PWDDB" ] || : > "$PWDDB"
+
+    cat > "$CONF" <<EOF
+[global]
+    netbios name = ${HOSTNAME:-NAS200}
+    server string = ${DESCRIPTION:-Linksys NAS200 Storage}
+    workgroup = ${WORKGROUP:-WORKGROUP}
+    server min protocol = SMB2_02
+    server max protocol = SMB3_11
+    map to guest = bad user
+    guest account = nobody
+    restrict anonymous = 0
+EOF
+
+    if [ -f "${CFG_DIR}/shares.conf" ]; then
+        while IFS='|' read -r sname spath sdesc sguest sro srw; do
+            [ -z "$sname" ] && continue
+            [ -z "$spath" ] && continue
+            [ -d "$spath" ] || mkdir -p "$spath" 2>/dev/null || true
+            cat >> "$CONF" <<EOF
+
+[${sname}]
+    comment = ${sdesc:-Shared folder}
+    path = ${spath}
+    browseable = yes
+    read only = no
+    create mask = 0664
+    directory mask = 0775
+EOF
+            if [ "${sguest:-0}" = "1" ]; then
+                echo "    guest ok = yes" >> "$CONF"
+            else
+                echo "    guest ok = no" >> "$CONF"
+                USERS=""
+                [ -n "$srw" ] && USERS="$srw"
+                [ -n "$sro" ] && USERS="${USERS:+${USERS},}${sro}"
+                [ -n "$USERS" ] && echo "    valid users = ${USERS}" >> "$CONF"
+                [ -n "$sro" ] && echo "    read list = ${sro}" >> "$CONF"
+                [ -n "$srw" ] && echo "    write list = ${srw}" >> "$CONF"
+            fi
+        done < "${CFG_DIR}/shares.conf"
+    fi
+
+    # Automatically share mounted USB drives if present
+    for n in 1 2; do
+        if mountpoint -q "/mnt/usb/usb${n}" 2>/dev/null; then
+            cat >> "$CONF" <<EOF
+
+[USB${n}]
+    comment = USB Port ${n} Drive
+    path = /mnt/usb/usb${n}
+    browseable = yes
+    read only = no
+    guest ok = yes
+EOF
+        fi
+    done
+}
+
+cmd_start() {
+    [ "${SMB_ENABLED:-1}" = "1" ] || { log "SMB disabled in config"; return 0; }
+    modprobe ksmbd 2>/dev/null || true
+    if [ ! -d /sys/class/ksmbd-control ]; then
+        log "ksmbd kernel module not available"
+        return 0
+    fi
+    gen_conf
+    mkdir -p /etc/ksmbd /run
+    ksmbd.mountd --config "$CONF" --pwddb "$PWDDB" >/dev/null 2>&1 &
+    sleep 1
+    log "ksmbd SMB2/SMB3 server started"
+}
+
+cmd_stop() {
+    ksmbd.control --shutdown >/dev/null 2>&1 || true
+    killall ksmbd.mountd 2>/dev/null || true
+}
+
+cmd_adduser() {
+    USER="$1"
+    PASS="$2"
+    mkdir -p "${CFG_DIR}/ksmbd"
+    [ -f "$PWDDB" ] || : > "$PWDDB"
+    ksmbd.adduser -i "$PWDDB" -a "$USER" -p "$PASS" >/dev/null 2>&1 || \
+        ksmbd.adduser -i "$PWDDB" -u "$USER" -p "$PASS" >/dev/null 2>&1 || true
+}
+
+cmd_deluser() {
+    USER="$1"
+    [ -f "$PWDDB" ] && ksmbd.adduser -i "$PWDDB" -d "$USER" >/dev/null 2>&1 || true
+}
+
+case "${1:-}" in
+    start)   cmd_start ;;
+    stop)    cmd_stop ;;
+    restart) cmd_stop; sleep 1; cmd_start ;;
+    reload)  gen_conf; ksmbd.control --reload >/dev/null 2>&1 || { cmd_stop; cmd_start; } ;;
+    adduser) shift; cmd_adduser "$@" ;;
+    deluser) shift; cmd_deluser "$@" ;;
+    *)
+        echo "Usage: nas200-smb {start|stop|restart|reload|adduser <u> <p>|deluser <u>}" >&2
+        exit 1
+        ;;
+esac

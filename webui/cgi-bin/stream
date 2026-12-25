@@ -1,0 +1,129 @@
+#!/bin/sh
+# NAS200 Basic Authenticated File & Media Streamer (/cgi-bin/stream)
+# Supports HTTP 206 Partial Content byte-range seeking for HTML5 audio/video!
+
+set -u
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+SESS_DIR="/var/run/nas200-sessions"
+SHARE_ROOT="/mnt/shares"
+
+# Verify active session cookie
+SID="$(printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= '$1=="nas200_sid" {print $2; exit}' | tr -cd 'a-f0-9')"
+if [ -z "$SID" ] || [ ! -f "${SESS_DIR}/${SID}" ]; then
+    printf 'Status: 401 Unauthorized\r\nContent-Type: text/plain\r\n\r\nUnauthorized\n'
+    exit 0
+fi
+
+urldecode() {
+    printf '%s' "$1" | awk '
+    BEGIN {
+        for (i = 0; i < 256; i++) hex[sprintf("%02x", i)] = hex[sprintf("%02X", i)] = sprintf("%c", i)
+    }
+    {
+        gsub(/\+/, " ")
+        out = ""
+        n = length($0)
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (c == "%" && i + 2 <= n) {
+                h = substr($0, i + 1, 2)
+                if (h in hex) { out = out hex[h]; i += 2; continue }
+            }
+            out = out c
+        }
+        printf "%s", out
+    }'
+}
+
+get_qs() {
+    KEY="$1"
+    printf '%s' "${QUERY_STRING:-}" | tr '&' '\n' | awk -F= -v k="$KEY" '$1==k {print substr($0, length(k)+2); exit}'
+}
+
+REL="$(urldecode "$(get_qs path)" | sed 's|^/*||')"
+DL="$(get_qs download)"
+
+case "$REL" in
+    ""|*..*)
+        printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid path\n'
+        exit 0
+        ;;
+esac
+
+TOP="${REL%%/*}"
+REST="${REL#"$TOP"}"
+if [ ! -e "${SHARE_ROOT}/${TOP}" ]; then
+    printf 'Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nNot found\n'
+    exit 0
+fi
+
+BASE_REAL="$(readlink -f "${SHARE_ROOT}/${TOP}")"
+FILE="$(readlink -f "${BASE_REAL}${REST}" 2>/dev/null || true)"
+case "$FILE" in
+    "$BASE_REAL"/*) ;;
+    *)
+        printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nForbidden\n'
+        exit 0
+        ;;
+esac
+
+if [ ! -f "$FILE" ]; then
+    printf 'Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nFile not found\n'
+    exit 0
+fi
+
+FNAME="$(basename "$FILE" | tr -d '"\r\n')"
+EXT="$(printf '%s' "${FNAME##*.}" | tr 'A-Z' 'a-z')"
+case "$EXT" in
+    jpg|jpeg) MIME="image/jpeg" ;;
+    png)      MIME="image/png" ;;
+    gif)      MIME="image/gif" ;;
+    webp)     MIME="image/webp" ;;
+    mp3)      MIME="audio/mpeg" ;;
+    flac)     MIME="audio/flac" ;;
+    ogg)      MIME="audio/ogg" ;;
+    wav)      MIME="audio/wav" ;;
+    m4a)      MIME="audio/mp4" ;;
+    opus)     MIME="audio/opus" ;;
+    mp4)      MIME="video/mp4" ;;
+    webm)     MIME="video/webm" ;;
+    pdf)      MIME="application/pdf" ;;
+    txt|log)  MIME="text/plain; charset=utf-8" ;;
+    *)        MIME="application/octet-stream" ;;
+esac
+
+SIZE="$(stat -c '%s' "$FILE")"
+DISP=""
+[ "$DL" = "1" ] && DISP="Content-Disposition: attachment; filename=\"${FNAME}\"\r\n"
+
+# Handle HTTP Range requests (bytes=start-end) for HTML5 audio/video scrubbing
+if [ -n "${HTTP_RANGE:-}" ] && [ "$SIZE" -gt 0 ]; then
+    RNG="${HTTP_RANGE#bytes=}"
+    RNG="${RNG%%,*}"
+    START="${RNG%%-*}"
+    END="${RNG#*-}"
+    [ -z "$START" ] && START=0
+    [ -z "$END" ] && END=$((SIZE - 1))
+    [ "$END" -ge "$SIZE" ] && END=$((SIZE - 1))
+    if [ "$START" -ge 0 ] && [ "$START" -le "$END" ]; then
+        LEN=$((END - START + 1))
+        printf 'Status: 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Range: bytes %s-%s/%s\r\nContent-Length: %s\r\n%b\r\n' \
+            "$MIME" "$START" "$END" "$SIZE" "$LEN" "$DISP"
+        # Fast chunked slice with dd (iflag=skip_bytes,count_bytes if supported, else block-aligned)
+        SKIP_BLK=$((START / 4096))
+        SKIP_REM=$((START % 4096))
+        dd if="$FILE" bs=4096 skip="$SKIP_BLK" 2>/dev/null | (
+            [ "$SKIP_REM" -gt 0 ] && dd bs=1 count="$SKIP_REM" of=/dev/null 2>/dev/null || true
+            FULL_BLKS=$((LEN / 4096))
+            REM_BYTES=$((LEN % 4096))
+            [ "$FULL_BLKS" -gt 0 ] && dd bs=4096 count="$FULL_BLKS" 2>/dev/null || true
+            [ "$REM_BYTES" -gt 0 ] && dd bs=1 count="$REM_BYTES" 2>/dev/null || true
+        )
+        exit 0
+    fi
+fi
+
+printf 'Status: 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Length: %s\r\n%b\r\n' \
+    "$MIME" "$SIZE" "$DISP"
+cat "$FILE"

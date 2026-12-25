@@ -1,0 +1,57 @@
+#!/bin/sh
+# nas200-healthcheck - Periodic disk-full, RAID, SMART & smart-fan monitor
+CFG_DIR="/var/nas200/cfg"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+THRESH="${DISK_FULL_THRESHOLD:-90}"
+FULL_FLAG=0
+
+for m in /mnt/volumes/*; do
+    [ -d "$m" ] && mountpoint -q "$m" || continue
+    PCT="$(df -P "$m" | awk 'NR==2 {gsub("%",""); print $5}')"
+    if [ "${PCT:-0}" -ge "$THRESH" ] 2>/dev/null; then
+        FULL_FLAG=1
+        logger -t nas200-health "WARNING: Volume ${m} is ${PCT}% full (threshold ${THRESH}%)"
+        if [ ! -f "/var/run/alert-full-$(basename "$m")" ]; then
+            touch "/var/run/alert-full-$(basename "$m")"
+            /usr/sbin/nas200-mail send "Disk Full Warning (${PCT}%)" "Volume ${m} has reached ${PCT}% capacity (threshold ${THRESH}%)." 2>/dev/null || true
+        fi
+    else
+        rm -f "/var/run/alert-full-$(basename "$m")"
+    fi
+done
+
+if [ "$FULL_FLAG" -eq 1 ]; then
+    /usr/bin/nas200-led diskfull_on 2>/dev/null || true
+else
+    /usr/bin/nas200-led diskfull_off 2>/dev/null || true
+fi
+
+# Check RAID degraded status
+if [ -f /proc/mdstat ] && grep -q '\[.*_.*\]' /proc/mdstat; then
+    /usr/bin/nas200-led error 2>/dev/null || true
+    if [ ! -f /var/run/alert-raid ]; then
+        touch /var/run/alert-raid
+        /usr/sbin/nas200-mail send "RAID Degraded Alert" "$(cat /proc/mdstat)" 2>/dev/null || true
+    fi
+else
+    rm -f /var/run/alert-raid
+fi
+
+# Smart Fan control: if FAN_SMART=1 and all SATA disks are in standby, turn fan off; otherwise on
+if [ "${FAN_SMART:-0}" = "1" ]; then
+    ALL_STANDBY=1
+    FOUND=0
+    for d in $(/usr/sbin/nas200-storage list-sata 2>/dev/null); do
+        FOUND=1
+        if ! hdparm -C "/dev/${d}" 2>/dev/null | grep -qi "standby"; then
+            ALL_STANDBY=0
+            break
+        fi
+    done
+    if [ "$FOUND" -eq 1 ] && [ "$ALL_STANDBY" -eq 1 ]; then
+        /usr/bin/nas200-led fan_off 2>/dev/null || true
+    else
+        /usr/bin/nas200-led fan_on 2>/dev/null || true
+    fi
+fi

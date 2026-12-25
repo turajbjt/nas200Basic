@@ -1,0 +1,60 @@
+From: NAS200 Basic Firmware <nas200basic@localhost>
+Subject: [PATCH 1/2] x86/boot: sanitize Linksys NAS200 RedBoot 0x0201 boot_params
+
+Stock Linksys NAS200 RedBoot (eCos 2.0) zeros only the first 512 bytes of
+0x90000, copies 42 bytes of setup_header, sets version=0x0201 and
+type_of_loader=0x20, populates cmd_line_ptr=0x93400, and hardcodes a dummy
+ramdisk_image=0x1a00000 / ramdisk_size=0x600000 even when booting SquashFS
+from /dev/mtdblock1.
+
+Sanitize the uninitialized boot_params tail, clear the dummy initrd pointer,
+and bump hdr.version to 0x0202 so modern kernels parse RedBoot's command line
+cleanly without affecting QEMU or standard x86 bootloaders.
+---
+ arch/x86/kernel/head32.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/arch/x86/kernel/head32.c b/arch/x86/kernel/head32.c
+index 8ad0d2a..c49b2f1 100644
+--- a/arch/x86/kernel/head32.c
++++ b/arch/x86/kernel/head32.c
+@@ -46,6 +46,28 @@ static void zap_early_initrd_mapping(void)
+ static inline void zap_early_initrd_mapping(void) { }
+ #endif
+ 
++static void __init nas200_fixup_redboot_params(void)
++{
++	if (boot_params.hdr.version == 0x0201 &&
++	    boot_params.hdr.type_of_loader == 0x20 &&
++	    boot_params.hdr.cmd_line_ptr == 0x93400) {
++		/*
++		 * RedBoot only initialized bytes 0x000..0x227 of boot_params;
++		 * clear the uninitialized tail so sanitize_boot_params() and
++		 * early setup never see stale RAM values.
++		 */
++		memset(((u8 *)&boot_params) + 0x228, 0,
++		       sizeof(boot_params) - 0x228);
++		boot_params.hdr.version = 0x0202;
++
++		if (boot_params.hdr.ramdisk_image == 0x01a00000 &&
++		    boot_params.hdr.ramdisk_size == 0x00600000) {
++			boot_params.hdr.ramdisk_image = 0;
++			boot_params.hdr.ramdisk_size = 0;
++		}
++	}
++}
++
+ asmlinkage __visible void __init __noreturn i386_start_kernel(void)
+ {
+ 	/* Make sure IDT is set up before any exception happens */
+@@ -56,6 +78,8 @@ asmlinkage __visible void __init __noreturn i386_start_kernel(void)
+ 
+ 	cr4_init_shadow();
+ 
++	nas200_fixup_redboot_params();
++
+ 	sanitize_boot_params(&boot_params);
+ 
+ 	x86_early_init_platform_quirks();
+-- 
+2.39.0

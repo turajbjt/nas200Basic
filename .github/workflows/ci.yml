@@ -1,0 +1,128 @@
+name: NAS200 Basic Firmware CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-unit:
+    name: "Check 1: Lint, Static Analysis & Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install static analysis tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Python syntax & firmware packer unit tests
+        run: |
+          python3 -m py_compile tools/mkfw.py tools/check_elf_deps.py tools/test_mkfw.py
+          make test-unit
+
+      - name: POSIX shell syntax check (sh -n)
+        run: |
+          for f in \
+            buildroot/board/nas200/post-build.sh \
+            buildroot/board/nas200/post-fakeroot.sh \
+            buildroot/board/nas200/rootfs-overlay/etc/init.d/* \
+            buildroot/board/nas200/rootfs-overlay/usr/sbin/* \
+            buildroot/board/nas200/rootfs-overlay/usr/share/udhcpc/default.script \
+            webui/cgi-bin/*; do
+            sh -n "$f"
+          done
+          bash -n tools/qemu_test.sh
+
+      - name: ShellCheck static analysis
+        run: |
+          shellcheck -S error \
+            buildroot/board/nas200/post-build.sh \
+            buildroot/board/nas200/post-fakeroot.sh \
+            buildroot/board/nas200/rootfs-overlay/etc/init.d/* \
+            buildroot/board/nas200/rootfs-overlay/usr/sbin/* \
+            buildroot/board/nas200/rootfs-overlay/usr/share/udhcpc/default.script \
+            webui/cgi-bin/* \
+            tools/qemu_test.sh
+
+      - name: Client JavaScript syntax check
+        run: node --check webui/app.js
+
+      - name: Strict C syntax & FORTIFY_SOURCE=3 check
+        run: |
+          gcc -Wall -Wextra -Werror -O2 -D_FORTIFY_SOURCE=3 -fsyntax-only \
+            buildroot/package/nas200-hwmond/src/nas200-hwmond.c \
+            buildroot/package/nas200-hwmond/src/nas200-led.c
+
+  build-and-pack:
+    name: "Check 2: Reproducible Build, ELF Audit & 8 MiB Pack"
+    needs: lint-and-unit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Restore Buildroot download & ccache caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            .ccache
+          key: nas200basic-br2026023-${{ hashFiles('buildroot/configs/nas200_basic_defconfig', 'buildroot/board/nas200/linux.config', 'buildroot/board/nas200/busybox.config') }}
+          restore-keys: |
+            nas200basic-br2026023-
+
+      - name: Build Docker Buildroot 2026.02 LTS container
+        run: make docker
+
+      - name: Compile firmware, audit ELFs, and pack verified 8 MiB .bin
+        run: make all
+
+      - name: Upload firmware & boot test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nas200-basic-firmware
+          path: |
+            VERSION
+            out/build/images/bzImage
+            out/build/images/rootfs.squashfs
+            out/release/nas200-basic-v*.bin
+          retention-days: 14
+
+  qemu-e2e:
+    name: "Check 3: QEMU i486/32MB End-to-End Verification"
+    needs: build-and-pack
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nas200-basic-firmware
+          path: .
+
+      - name: Install QEMU i386 & test utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 e2fsprogs netcat-openbsd curl
+
+      - name: Verify packed 8 MiB .bin image
+        run: |
+          VER="$(cat VERSION)"
+          python3 tools/mkfw.py verify "out/release/nas200-basic-v${VER}.bin" --pid assets/nd51.pid
+
+      - name: Run 8-stage QEMU (-cpu 486 -m 32) end-to-end verification
+        run: bash tools/qemu_test.sh "$(cat VERSION)"

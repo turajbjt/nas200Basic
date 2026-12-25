@@ -1,0 +1,37 @@
+#!/bin/sh
+# S60cron: scheduled health check, DDNS update, NTP refresh, and user backup jobs
+CFG_DIR="/var/nas200/cfg"
+
+rebuild_crontab() {
+    mkdir -p /var/spool/cron/crontabs
+    CRON="/var/spool/cron/crontabs/root"
+    cat > "$CRON" <<'EOF'
+# NAS200 Basic system jobs
+*/10 * * * * /usr/sbin/nas200-healthcheck >/dev/null 2>&1
+*/15 * * * * /usr/sbin/nas200-ddns update >/dev/null 2>&1
+0 */6 * * * /usr/sbin/nas200-ntp sync >/dev/null 2>&1
+EOF
+    # Append scheduled backup jobs from backups.conf (format: id|name|schedule|src|dst|enabled)
+    if [ -f "${CFG_DIR}/backups.conf" ]; then
+        while IFS='|' read -r bid bname bsched bsrc bdst ben; do
+            [ -z "$bid" ] && continue
+            [ "${ben:-1}" = "1" ] || continue
+            [ -n "$bsched" ] || continue
+            printf '%s /usr/sbin/nas200-backup run %s >/dev/null 2>&1\n' "$bsched" "$bid" >> "$CRON"
+        done < "${CFG_DIR}/backups.conf"
+    fi
+}
+
+case "$1" in
+    start)
+        rebuild_crontab
+        crond -b -S -c /var/spool/cron/crontabs
+        ;;
+    stop)
+        killall crond 2>/dev/null || true
+        ;;
+    restart|reload)
+        $0 stop
+        $0 start
+        ;;
+esac

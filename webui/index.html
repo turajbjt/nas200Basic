@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Linksys NAS200 — Storage System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Sign-in View -->
+  <main id="login-view" class="login-shell" hidden>
+    <section class="login-card" aria-labelledby="login-heading">
+      <div class="brand-lockup">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <h1 id="login-heading">Linksys NAS200</h1>
+          <p class="muted">Modernized Storage Administration (HTTPS)</p>
+        </div>
+      </div>
+      <form id="login-form" method="post" action="/cgi-bin/api?action=login" aria-labelledby="login-heading">
+        <div class="field">
+          <label for="login-user">Username</label>
+          <input id="login-user" name="username" type="text" value="admin" required
+                 autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
+        </div>
+        <div class="field">
+          <label for="login-pass">Password</label>
+          <div class="pw-wrap">
+            <input id="login-pass" name="password" type="password" required
+                   autocomplete="current-password" enterkeyhint="done">
+            <button type="button" class="btn-ghost pw-toggle" data-target="login-pass" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <p id="login-error" class="form-error" role="alert" aria-live="assertive"></p>
+        <button type="submit" class="btn-primary full-width">Sign in</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Main Admin App Shell -->
+  <div id="app-shell" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="nav-toggle" type="button" class="btn-ghost mobile-only" aria-expanded="false" aria-controls="sidebar">Menu</button>
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span id="top-hostname" class="brand-title">NAS200</span>
+        <span id="top-version" class="badge">v1.0.0</span>
+      </div>
+      <div class="topbar-right">
+        <span class="badge badge-ok" title="Encrypted TLS connection">HTTPS</span>
+        <button id="theme-btn" type="button" class="btn-ghost" aria-label="Toggle color theme">Theme</button>
+        <button id="logout-btn" type="button" class="btn-ghost">Sign out</button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <nav id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <div class="nav-group-label">Overview</div>
+        <button type="button" class="nav-item active" data-view="status">Status</button>
+        <button type="button" class="nav-item" data-view="files">My Files</button>
+        <button type="button" class="nav-item" data-view="media">Media Library</button>
+        <button type="button" class="nav-item" data-view="downloads">Downloads</button>
+
+        <div class="nav-group-label">Administration</div>
+        <button type="button" class="nav-item" data-view="users">Users &amp; SSH</button>
+        <button type="button" class="nav-item" data-view="shares">Shared Folders</button>
+        <button type="button" class="nav-item" data-view="disks">Disks &amp; RAID</button>
+        <button type="button" class="nav-item" data-view="backup">Backup</button>
+        <button type="button" class="nav-item" data-view="system">System Settings</button>
+        <button type="button" class="nav-item" data-view="firmware">Firmware &amp; Logs</button>
+      </nav>
+
+      <main id="content" class="content" tabindex="-1">
+        <!-- STATUS -->
+        <section id="view-status" class="view">
+          <div class="view-head">
+            <h1>System Status</h1>
+            <button type="button" class="btn-secondary" id="btn-refresh-status">Refresh</button>
+          </div>
+          <div class="grid-3">
+            <article class="card">
+              <h2>Device</h2>
+              <dl class="kv" id="kv-device"></dl>
+            </article>
+            <article class="card">
+              <h2>Services &amp; Ports</h2>
+              <div id="service-badges" class="pill-row"></div>
+              <dl class="kv" id="kv-net"></dl>
+            </article>
+            <article class="card">
+              <h2>Resources (32 MB RAM + ZRAM)</h2>
+              <div class="meter-block">
+                <div class="meter-head"><span>RAM</span><span id="txt-ram">—</span></div>
+                <progress id="prog-ram" max="100" value="0"></progress>
+              </div>
+              <div class="meter-block">
+                <div class="meter-head"><span>ZRAM Swap</span><span id="txt-swap">—</span></div>
+                <progress id="prog-swap" max="100" value="0"></progress>
+              </div>
+              <dl class="kv" id="kv-perf"></dl>
+            </article>
+          </div>
+          <article class="card">
+            <h2 id="cap-volumes">Mounted Storage Volumes</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-volumes" class="table-wrapper">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Volume</th><th>Device</th><th>Filesystem</th><th>Used</th><th>Available</th><th>Usage</th></tr>
+                </thead>
+                <tbody id="tbl-volumes"></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <h2>Software RAID Status</h2>
+            <pre id="pre-raid" class="code-box">Loading...</pre>
+          </article>
+        </section>
+
+        <!-- MY FILES -->
+        <section id="view-files" class="view" hidden>
+          <div class="view-head">
+            <h1>My Files</h1>
+            <div class="actions">
+              <button type="button" class="btn-secondary" id="btn-files-up">Up</button>
+              <button type="button" class="btn-secondary" id="btn-files-mkdir">New Folder</button>
+              <label class="btn-primary file-btn">
+                Upload File
+                <input type="file" id="inp-file-upload" class="visually-hidden">
+              </label>
+            </div>
+          </div>
+          <p class="breadcrumb">Location: <code id="txt-files-path">/</code></p>
+          <article class="card">
+            <div tabindex="0" role="region" aria-label="Files list" class="table-wrapper">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Name</th><th>Type</th><th>Size</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="tbl-files"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- MEDIA LIBRARY -->
+        <section id="view-media" class="view" hidden>
+          <div class="view-head">
+            <h1>Media Library</h1>
+            <div class="actions">
+              <button type="button" class="btn-secondary media-filter active" data-cat="all">All</button>
+              <button type="button" class="btn-secondary media-filter" data-cat="photo">Photos</button>
+              <button type="button" class="btn-secondary media-filter" data-cat="audio">Audio</button>
+              <button type="button" class="btn-secondary media-filter" data-cat="video">Video</button>
+            </div>
+          </div>
+          <article id="audio-player-bar" class="card player-bar" hidden>
+            <div class="player-info">
+              <strong id="audio-title">—</strong>
+              <audio id="audio-el" controls preload="metadata"></audio>
+            </div>
+          </article>
+          <div id="media-grid" class="media-grid"></div>
+        </section>
+
+        <!-- DOWNLOADS -->
+        <section id="view-downloads" class="view" hidden>
+          <div class="view-head">
+            <h1>Download Manager</h1>
+            <div class="actions">
+              <button type="button" class="btn-secondary" id="btn-dl-refresh">Refresh</button>
+              <button type="button" class="btn-secondary" id="btn-dl-clear">Clear Finished</button>
+            </div>
+          </div>
+          <article class="card">
+            <h2 id="h-dl-new">Queue New Download (HTTPS / HTTP / SFTP)</h2>
+            <form id="form-dl-add" class="form-inline" aria-labelledby="h-dl-new">
+              <div class="field grow">
+                <label for="dl-url">URL</label>
+                <input id="dl-url" name="url" type="url" required placeholder="https://example.com/file.iso"
+                       autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="dl-share">Destination Share</label>
+                <select id="dl-share" name="share"></select>
+              </div>
+              <button type="submit" class="btn-primary">Start Download</button>
+            </form>
+          </article>
+          <article class="card">
+            <h2 id="cap-dl">Download Queue</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-dl" class="table-wrapper">
+              <table class="data-table">
+                <thead>
+                  <tr><th>File</th><th>Status</th><th>Size</th><th>Started</th><th>Action</th></tr>
+                </thead>
+                <tbody id="tbl-downloads"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- USERS & SSH -->
+        <section id="view-users" class="view" hidden>
+          <div class="view-head"><h1>Users &amp; SSH Access</h1></div>
+          <div class="grid-2">
+            <article class="card">
+              <h2 id="h-user-add">Create NAS User (SMB2/SMB3 &amp; System)</h2>
+              <form id="form-user-add" aria-labelledby="h-user-add">
+                <div class="field">
+                  <label for="u-name">Username</label>
+                  <input id="u-name" name="username" type="text" required pattern="[A-Za-z0-9._-]{2,24}"
+                         autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="u-pass">Password</label>
+                  <input id="u-pass" name="password" type="password" required minlength="4" autocomplete="new-password">
+                </div>
+                <div class="field">
+                  <label for="u-desc">Description</label>
+                  <input id="u-desc" name="description" type="text">
+                </div>
+                <button type="submit" class="btn-primary">Add User</button>
+              </form>
+            </article>
+            <article class="card">
+              <h2 id="h-admin-pw">Change Admin / Root SSH Password</h2>
+              <form id="form-admin-pw" aria-labelledby="h-admin-pw">
+                <div class="field">
+                  <label for="pw-target">Account</label>
+                  <select id="pw-target" name="target">
+                    <option value="admin">Web UI Administrator (admin)</option>
+                    <option value="root">SSH / SFTP Root Account (root)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pw-new">New Password</label>
+                  <input id="pw-new" name="password" type="password" required minlength="4" autocomplete="new-password">
+                </div>
+                <button type="submit" class="btn-primary">Update Password</button>
+              </form>
+            </article>
+          </div>
+          <article class="card">
+            <h2 id="cap-users">NAS Users</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-users" class="table-wrapper">
+              <table class="data-table">
+                <thead><tr><th>Username</th><th>Description</th><th>Action</th></tr></thead>
+                <tbody id="tbl-users"></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <h2 id="h-ssh-keys">SSH Authorized Public Keys (Ed25519 / RSA)</h2>
+            <form id="form-ssh-keys" aria-labelledby="h-ssh-keys">
+              <div class="field">
+                <label for="txt-ssh-keys">One public key per line (for passwordless SSH/SCP/SFTP as root)</label>
+                <textarea id="txt-ssh-keys" name="keys" rows="4" spellcheck="false"></textarea>
+              </div>
+              <button type="submit" class="btn-primary">Save SSH Keys</button>
+            </form>
+          </article>
+        </section>
+
+        <!-- SHARED FOLDERS -->
+        <section id="view-shares" class="view" hidden>
+          <div class="view-head"><h1>Shared Folders (SMB2/SMB3 &amp; Web)</h1></div>
+          <article class="card">
+            <h2 id="h-share-add">Add or Update Shared Folder</h2>
+            <form id="form-share-add" aria-labelledby="h-share-add">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="sh-name">Share Name</label>
+                  <input id="sh-name" name="name" type="text" required pattern="[A-Za-z0-9._-]{1,32}"
+                         autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="sh-vol">Storage Volume</label>
+                  <select id="sh-vol" name="volume" required></select>
+                </div>
+                <div class="field">
+                  <label for="sh-desc">Description</label>
+                  <input id="sh-desc" name="description" type="text">
+                </div>
+                <div class="field">
+                  <label for="sh-rw">Read/Write Users (comma-separated)</label>
+                  <input id="sh-rw" name="rw_users" type="text" autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="sh-ro">Read-Only Users (comma-separated)</label>
+                  <input id="sh-ro" name="ro_users" type="text" autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field check-field">
+                  <input id="sh-guest" name="guest" type="checkbox" value="1" checked>
+                  <label for="sh-guest">Allow guest (public) access</label>
+                </div>
+              </div>
+              <button type="submit" class="btn-primary">Save Share</button>
+            </form>
+          </article>
+          <article class="card">
+            <h2 id="cap-shares">Configured Shares</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-shares" class="table-wrapper">
+              <table class="data-table">
+                <thead><tr><th>Name</th><th>Path</th><th>Guest</th><th>RW Users</th><th>RO Users</th><th>Action</th></tr></thead>
+                <tbody id="tbl-shares"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- DISKS & RAID -->
+        <section id="view-disks" class="view" hidden>
+          <div class="view-head">
+            <h1>Disk Configuration &amp; Utility</h1>
+            <button type="button" class="btn-secondary" id="btn-disks-refresh">Refresh</button>
+          </div>
+          <article class="card">
+            <h2 id="cap-disks">Internal SATA Drives (S.M.A.R.T.)</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-disks" class="table-wrapper">
+              <table class="data-table">
+                <thead><tr><th>Device</th><th>Model</th><th>Capacity</th><th>S.M.A.R.T.</th><th>Temp</th><th>Power</th><th>Check</th></tr></thead>
+                <tbody id="tbl-disks"></tbody>
+              </table>
+            </div>
+          </article>
+          <div class="grid-2">
+            <article class="card">
+              <h2 id="h-disk-mode">Volume Mode (Formats All SATA Drives)</h2>
+              <form id="form-disk-mode" aria-labelledby="h-disk-mode">
+                <fieldset class="radio-group">
+                  <legend>Choose Disk Layout</legend>
+                  <label class="radio-row"><input type="radio" name="mode" value="separate" checked> Two separate disks (ext4, Recommended)</label>
+                  <label class="radio-row"><input type="radio" name="mode" value="linear"> One large combined disk (JBOD / Linear)</label>
+                  <label class="radio-row"><input type="radio" name="mode" value="raid1"> Mirroring (RAID 1 — redundancy)</label>
+                  <label class="radio-row"><input type="radio" name="mode" value="raid0"> Striping (RAID 0 — performance)</label>
+                </fieldset>
+                <p class="hint">Existing stock XFS drives mount automatically without reformatting.</p>
+                <button type="submit" class="btn-danger">Apply &amp; Format Drives</button>
+              </form>
+            </article>
+            <article class="card">
+              <h2 id="h-disk-power">Standby, Fan &amp; Disk Full Alert</h2>
+              <form id="form-disk-power" aria-labelledby="h-disk-power">
+                <div class="field">
+                  <label for="dp-standby">HDD Standby Idle Timeout (minutes, 0 = disabled)</label>
+                  <input id="dp-standby" name="standby_minutes" type="number" min="0" max="240" value="15">
+                </div>
+                <div class="field">
+                  <label for="dp-thresh">Disk Full Warning Threshold (%)</label>
+                  <input id="dp-thresh" name="disk_full_threshold" type="number" min="50" max="99" value="90">
+                </div>
+                <div class="field check-field">
+                  <input id="dp-fansmart" name="fan_smart" type="checkbox" value="1">
+                  <label for="dp-fansmart">Power off cooling fan when drives enter standby</label>
+                </div>
+                <div class="actions">
+                  <button type="submit" class="btn-primary">Save Power Settings</button>
+                  <button type="button" class="btn-secondary" id="btn-fan-on">Fan On</button>
+                  <button type="button" class="btn-secondary" id="btn-fan-off">Fan Off</button>
+                </div>
+              </form>
+            </article>
+          </div>
+          <article class="card">
+            <h2>USB Storage Ports</h2>
+            <div class="actions">
+              <button type="button" class="btn-secondary" data-usb-eject="1">Safely Eject USB 1</button>
+              <button type="button" class="btn-secondary" data-usb-eject="2">Safely Eject USB 2</button>
+              <button type="button" class="btn-danger" data-usb-fmt="1:ext4">Format USB 1 (ext4)</button>
+              <button type="button" class="btn-danger" data-usb-fmt="1:vfat">Format USB 1 (FAT32)</button>
+              <button type="button" class="btn-danger" data-usb-fmt="2:ext4">Format USB 2 (ext4)</button>
+              <button type="button" class="btn-danger" data-usb-fmt="2:vfat">Format USB 2 (FAT32)</button>
+            </div>
+          </article>
+        </section>
+
+        <!-- BACKUP -->
+        <section id="view-backup" class="view" hidden>
+          <div class="view-head">
+            <h1>Backup Manager</h1>
+            <button type="button" class="btn-primary" id="btn-onetouch">Run One-Touch USB Copy Now</button>
+          </div>
+          <article class="card">
+            <h2 id="h-bkp-add">Create Scheduled Backup Job</h2>
+            <form id="form-bkp-add" aria-labelledby="h-bkp-add">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="b-name">Job Name</label>
+                  <input id="b-name" name="name" type="text" required>
+                </div>
+                <div class="field">
+                  <label for="b-sched">Cron Schedule (e.g. <code>0 3 * * *</code> daily at 3 AM)</label>
+                  <input id="b-sched" name="schedule" type="text" value="0 3 * * *" required
+                         autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="b-src">Source Folder Path</label>
+                  <input id="b-src" name="src" type="text" value="/mnt/shares/Public" required
+                         autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="b-dst">Destination Folder Path</label>
+                  <input id="b-dst" name="dst" type="text" value="/mnt/usb/usb1/Backup" required
+                         autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+              </div>
+              <button type="submit" class="btn-primary">Save Backup Job</button>
+            </form>
+          </article>
+          <article class="card">
+            <h2 id="cap-bkp">Backup Jobs</h2>
+            <div tabindex="0" role="region" aria-labelledby="cap-bkp" class="table-wrapper">
+              <table class="data-table">
+                <thead><tr><th>Name</th><th>Schedule</th><th>Source</th><th>Destination</th><th>Actions</th></tr></thead>
+                <tbody id="tbl-backups"></tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card">
+            <h2>Backup Log</h2>
+            <pre id="pre-bkp-log" class="code-box">No backup runs yet.</pre>
+          </article>
+        </section>
+
+        <!-- SYSTEM SETTINGS -->
+        <section id="view-system" class="view" hidden>
+          <div class="view-head"><h1>System Settings</h1></div>
+          <form id="form-settings" aria-label="System configuration">
+            <div class="grid-2">
+              <article class="card">
+                <h2>Identity &amp; Network</h2>
+                <div class="field"><label for="s-host">Server Name (Hostname)</label><input id="s-host" name="HOSTNAME" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+                <div class="field"><label for="s-desc">Description</label><input id="s-desc" name="DESCRIPTION" type="text"></div>
+                <div class="field"><label for="s-wg">Workgroup</label><input id="s-wg" name="WORKGROUP" type="text" autocorrect="off" spellcheck="false"></div>
+                <div class="field">
+                  <label for="s-netmode">IP Configuration</label>
+                  <select id="s-netmode" name="NET_MODE">
+                    <option value="dhcp">Obtain IP Automatically (DHCP)</option>
+                    <option value="static">Fixed Static IP Address</option>
+                  </select>
+                </div>
+                <div class="grid-2">
+                  <div class="field"><label for="s-ip">IP Address</label><input id="s-ip" name="IP_ADDR" type="text" inputmode="decimal"></div>
+                  <div class="field"><label for="s-mask">Subnet Mask</label><input id="s-mask" name="NETMASK" type="text" inputmode="decimal"></div>
+                  <div class="field"><label for="s-gw">Gateway</label><input id="s-gw" name="GATEWAY" type="text" inputmode="decimal"></div>
+                  <div class="field"><label for="s-dns1">Primary DNS</label><input id="s-dns1" name="DNS1" type="text" inputmode="decimal"></div>
+                </div>
+              </article>
+
+              <article class="card">
+                <h2>Services &amp; Security</h2>
+                <div class="field check-field"><input id="s-httpsred" name="HTTPS_REDIRECT" type="checkbox" value="1"><label for="s-httpsred">Redirect HTTP (80) to HTTPS (443)</label></div>
+                <div class="field check-field"><input id="s-smb" name="SMB_ENABLED" type="checkbox" value="1"><label for="s-smb">Enable Windows File Sharing (SMB2/SMB3 ksmbd)</label></div>
+                <div class="field check-field"><input id="s-ssh" name="SSH_ENABLED" type="checkbox" value="1"><label for="s-ssh">Enable SSH / SCP / SFTP Server</label></div>
+                <div class="field check-field"><input id="s-sshpw" name="SSH_PASSWORD_AUTH" type="checkbox" value="1"><label for="s-sshpw">Allow SSH Password Login (uncheck for key-only)</label></div>
+                <div class="field"><label for="s-sshport">SSH Port</label><input id="s-sshport" name="SSH_PORT" type="number" min="1" max="65535"></div>
+                <hr>
+                <h3>Date, Time &amp; NTP</h3>
+                <div class="field"><label for="s-tz">POSIX Timezone (e.g. <code>UTC0</code>, <code>EST5EDT</code>)</label><input id="s-tz" name="TIMEZONE" type="text" spellcheck="false"></div>
+                <div class="field check-field"><input id="s-ntp" name="NTP_ENABLED" type="checkbox" value="1"><label for="s-ntp">Enable NTP Automatic Time Sync</label></div>
+                <div class="field"><label for="s-ntpsrv">NTP Server</label><input id="s-ntpsrv" name="NTP_SERVER" type="text" spellcheck="false"></div>
+                <button type="button" class="btn-secondary" id="btn-ntp-sync">Sync Clock Now</button>
+              </article>
+
+              <article class="card">
+                <h2>Dynamic DNS (HTTPS DDNS)</h2>
+                <div class="field check-field"><input id="s-ddns" name="DDNS_ENABLED" type="checkbox" value="1"><label for="s-ddns">Enable Dynamic DNS</label></div>
+                <div class="field">
+                  <label for="s-ddnsp">Provider</label>
+                  <select id="s-ddnsp" name="DDNS_PROVIDER">
+                    <option value="duckdns">DuckDNS</option>
+                    <option value="noip">No-IP</option>
+                    <option value="dyndns">DynDNS</option>
+                    <option value="custom">Custom HTTPS URL</option>
+                  </select>
+                </div>
+                <div class="field"><label for="s-ddnsd">Domain / Hostname</label><input id="s-ddnsd" name="DDNS_DOMAIN" type="text" spellcheck="false"></div>
+                <div class="field"><label for="s-ddnsu">Username (No-IP / DynDNS)</label><input id="s-ddnsu" name="DDNS_USER" type="text" spellcheck="false"></div>
+                <div class="field"><label for="s-ddnst">Token / Password</label><input id="s-ddnst" name="DDNS_TOKEN" type="password"></div>
+                <div class="field"><label for="s-ddnsc">Custom Update URL</label><input id="s-ddnsc" name="DDNS_CUSTOM_URL" type="url" spellcheck="false"></div>
+                <button type="button" class="btn-secondary" id="btn-ddns-now">Update DDNS Now</button>
+              </article>
+
+              <article class="card">
+                <h2>Email Alerts (TLS SMTP)</h2>
+                <div class="field check-field"><input id="s-smtp" name="SMTP_ENABLED" type="checkbox" value="1"><label for="s-smtp">Enable Email Alerts (Disk Full, RAID, Backup)</label></div>
+                <div class="grid-2">
+                  <div class="field"><label for="s-smtph">SMTP Server</label><input id="s-smtph" name="SMTP_HOST" type="text" spellcheck="false"></div>
+                  <div class="field"><label for="s-smtpp">Port</label><input id="s-smtpp" name="SMTP_PORT" type="number"></div>
+                </div>
+                <div class="field">
+                  <label for="s-smtptls">Encryption</label>
+                  <select id="s-smtptls" name="SMTP_TLS">
+                    <option value="starttls">STARTTLS (Port 587)</option>
+                    <option value="smtps">Implicit TLS / SMTPS (Port 465)</option>
+                    <option value="none">Plain SMTP (LAN relay)</option>
+                  </select>
+                </div>
+                <div class="grid-2">
+                  <div class="field"><label for="s-smtpu">SMTP Username</label><input id="s-smtpu" name="SMTP_USER" type="text" spellcheck="false"></div>
+                  <div class="field"><label for="s-smtppw">SMTP Password (leave blank to keep)</label><input id="s-smtppw" name="SMTP_PASS" type="password"></div>
+                  <div class="field"><label for="s-smtpf">From Address</label><input id="s-smtpf" name="SMTP_FROM" type="email"></div>
+                  <div class="field"><label for="s-smtpto">Alert Recipient Email</label><input id="s-smtpto" name="SMTP_TO" type="email"></div>
+                </div>
+                <button type="button" class="btn-secondary" id="btn-smtp-test">Send Test Email</button>
+              </article>
+            </div>
+            <div class="sticky-save">
+              <button type="submit" class="btn-primary">Save &amp; Apply Settings</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- FIRMWARE & LOGS -->
+        <section id="view-firmware" class="view" hidden>
+          <div class="view-head"><h1>Firmware Upgrade &amp; Maintenance</h1></div>
+          <div class="grid-2">
+            <article class="card">
+              <h2 id="h-fw-up">Firmware Upgrade (.bin)</h2>
+              <p class="muted">Upload an 8 MiB NAS200 <code>.bin</code> image. PID &amp; MD5 are verified before flashing <code>mtd0</code>/<code>mtd1</code>; your config (<code>mtd2</code>) and RedBoot (<code>mtd3</code>) remain untouched.</p>
+              <form id="form-fw-upload" aria-labelledby="h-fw-up">
+                <div class="field">
+                  <label for="inp-fw-file">Firmware Image (.bin)</label>
+                  <input id="inp-fw-file" type="file" accept=".bin" required>
+                </div>
+                <progress id="prog-fw" max="100" value="0" hidden></progress>
+                <button type="submit" class="btn-primary">Verify &amp; Flash Firmware</button>
+              </form>
+            </article>
+            <article class="card">
+              <h2>Configuration &amp; Power</h2>
+              <div class="actions wrap">
+                <a class="btn-secondary" href="/cgi-bin/api?action=cfg_backup">Backup Config (.tar.gz)</a>
+                <label class="btn-secondary file-btn">
+                  Restore Config
+                  <input type="file" id="inp-cfg-restore" accept=".gz,.tgz" class="visually-hidden">
+                </label>
+                <button type="button" class="btn-danger" id="btn-factory-reset">Factory Reset</button>
+                <button type="button" class="btn-secondary" id="btn-reboot">Reboot NAS</button>
+                <button type="button" class="btn-danger" id="btn-poweroff">Power Off</button>
+              </div>
+            </article>
+          </div>
+          <article class="card">
+            <div class="view-head">
+              <h2>System Logs</h2>
+              <button type="button" class="btn-secondary" id="btn-logs-refresh">Refresh Logs</button>
+            </div>
+            <pre id="pre-logs" class="code-box">Loading...</pre>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal Dialog -->
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <h1 id="confirm-title" class="dialog-title">Confirm Action</h1>
+    <p id="confirm-message" class="muted"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn-secondary" autofocus>Cancel</button>
+      <button value="confirm" id="confirm-ok-btn" class="btn-danger">Confirm</button>
+    </form>
+  </dialog>
+
+  <!-- Media Lightbox Dialog -->
+  <dialog id="media-dialog" class="media-dialog" closedby="any" aria-labelledby="media-dialog-title">
+    <div class="dialog-head">
+      <h1 id="media-dialog-title" class="dialog-title">Media Preview</h1>
+      <form method="dialog"><button value="close" class="btn-ghost" autofocus>Close</button></form>
+    </div>
+    <div id="media-dialog-body" class="media-dialog-body"></div>
+  </dialog>
+
+  <!-- Live Status Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

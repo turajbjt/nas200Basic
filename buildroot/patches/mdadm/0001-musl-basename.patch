@@ -1,0 +1,31 @@
+From: NAS200 Basic Firmware <nas200basic@localhost>
+Subject: [PATCH] mdadm: provide GNU-compatible basename() for musl + GCC 14
+
+musl does not expose GNU basename(const char *) in <string.h>, which causes
+implicit declaration / int-conversion errors under GCC 14.
+---
+ mdadm.h | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/mdadm.h b/mdadm.h
+index 1a2b3c4..5d6e7f8 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -46,6 +46,15 @@ extern __off64_t lseek64 __P ((int __fd, __off64_t __offset, int __whence));
+ #include	<stdio.h>
+ #include	<errno.h>
+ #include	<string.h>
++#ifndef __GLIBC__
++static inline char *nas200_gnu_basename(const char *path)
++{
++	const char *base = strrchr(path, '/');
++	return (char *)(base ? base + 1 : path);
++}
++#undef basename
++#define basename(p) nas200_gnu_basename(p)
++#endif
+ #include	<syslog.h>
+ #include	<stdbool.h>
+ #include	<signal.h>
+-- 
+2.39.0

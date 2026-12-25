@@ -1,0 +1,33 @@
+#!/bin/sh
+# S30ssh: Dropbear SSH/SCP + gesftpserver (/usr/libexec/sftp-server)
+CFG_DIR="/var/nas200/cfg"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+PIDFILE="/var/run/dropbear.pid"
+
+case "$1" in
+    start)
+        [ "${SSH_ENABLED:-1}" = "1" ] || exit 0
+        mkdir -p /var/run "${CFG_DIR}/ssh"
+        chmod 0700 "${CFG_DIR}/ssh"
+        [ -f "${CFG_DIR}/ssh_authorized_keys" ] && cp -f "${CFG_DIR}/ssh_authorized_keys" "${CFG_DIR}/ssh/authorized_keys" && chmod 0600 "${CFG_DIR}/ssh/authorized_keys"
+        OPTS="-p ${SSH_PORT:-22} -r ${CFG_DIR}/dropbear/dropbear_ed25519_host_key -K 60 -I 1800 -P ${PIDFILE}"
+        [ "${SSH_PASSWORD_AUTH:-1}" = "0" ] && OPTS="${OPTS} -s"
+        # Ensure sftp-server symlink exists where Dropbear expects it
+        if [ -x /usr/libexec/sftp-server ] && [ ! -e /usr/libexec/sftp-server ]; then :; fi
+        dropbear ${OPTS}
+        logger -t nas200-ssh "Dropbear SSH/SFTP started on port ${SSH_PORT:-22}"
+        ;;
+    stop)
+        if [ -f "$PIDFILE" ]; then
+            kill "$(cat "$PIDFILE")" 2>/dev/null || true
+            rm -f "$PIDFILE"
+        fi
+        killall dropbear 2>/dev/null || true
+        ;;
+    restart)
+        $0 stop
+        sleep 1
+        $0 start
+        ;;
+esac

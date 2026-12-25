@@ -1,0 +1,64 @@
+#!/bin/sh
+# S10network: apply factory MAC from mtd3, configure DHCP/static IP, hostname, RTC & NTP
+CFG_DIR="/var/nas200/cfg"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+apply_factory_mac() {
+    [ -c /dev/mtd3 ] || return 0
+    MAC="$(dd if=/dev/mtd3 bs=1 skip=129520 count=6 2>/dev/null | od -An -tx1 | tr -d ' \n' | sed 's/../&:/g;s/:$//')"
+    # Validate non-zero, non-broadcast, unicast MAC (LSB of first byte == 0)
+    case "$MAC" in
+        ""|00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) return 0 ;;
+    esac
+    FIRST_OCTET="$(printf '%d' "0x${MAC%%:*}" 2>/dev/null || echo 1)"
+    [ $((FIRST_OCTET & 1)) -eq 0 ] || return 0
+    ip link set dev eth0 address "$MAC" 2>/dev/null || ifconfig eth0 hw ether "$MAC" 2>/dev/null || true
+    logger -t nas200-net "Applied factory MAC ${MAC} from mtd3"
+}
+
+start_net() {
+    hostname "${HOSTNAME:-NAS200}"
+    printf '127.0.0.1 localhost %s\n' "${HOSTNAME:-NAS200}" > /run/hosts
+
+    ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up
+
+    if [ -d /sys/class/net/eth0 ]; then
+        ip link set eth0 down 2>/dev/null || true
+        apply_factory_mac
+        ip link set eth0 up 2>/dev/null || ifconfig eth0 up
+
+        : > /run/resolv.conf
+
+        killall udhcpc 2>/dev/null || true
+        if [ "${NET_MODE:-dhcp}" = "static" ]; then
+            ip addr flush dev eth0 2>/dev/null || true
+            ifconfig eth0 "${IP_ADDR:-192.168.1.200}" netmask "${NETMASK:-255.255.255.0}" up
+            ip route del default 2>/dev/null || true
+            [ -n "${GATEWAY:-}" ] && route add default gw "${GATEWAY}" dev eth0 2>/dev/null || true
+            : > /run/resolv.conf
+            [ -n "${DNS1:-}" ] && echo "nameserver ${DNS1}" >> /run/resolv.conf
+            [ -n "${DNS2:-}" ] && echo "nameserver ${DNS2}" >> /run/resolv.conf
+            logger -t nas200-net "Configured static IP ${IP_ADDR:-192.168.1.200}"
+        else
+            # Acquire DHCP lease (backgrounds after lease or timeout); fall back to 192.168.1.200 if offline
+            udhcpc -i eth0 -x "hostname:${HOSTNAME:-NAS200}" -t 4 -T 2 -b -p /var/run/udhcpc.pid -s /usr/share/udhcpc/default.script >/dev/null 2>&1 || true
+            if ! ip -4 addr show eth0 2>/dev/null | grep -q "inet "; then
+                ifconfig eth0 "${IP_ADDR:-192.168.1.200}" netmask "${NETMASK:-255.255.255.0}" up
+                logger -t nas200-net "DHCP unavailable; using fallback IP ${IP_ADDR:-192.168.1.200}"
+            fi
+        fi
+    fi
+
+    # Timezone + hardware RTC + async NTP sync
+    echo "${TIMEZONE:-UTC0}" > /run/TZ
+    [ -c /dev/rtc0 ] && hwclock -s -u 2>/dev/null || true
+    if [ "${NTP_ENABLED:-1}" = "1" ] && [ -n "${NTP_SERVER:-}" ]; then
+        ( ntpd -n -q -p "${NTP_SERVER}" >/dev/null 2>&1 && [ -c /dev/rtc0 ] && hwclock -w -u 2>/dev/null ) &
+    fi
+}
+
+case "$1" in
+    start)   start_net ;;
+    stop)    killall udhcpc 2>/dev/null || true ;;
+    restart) $0 stop; $0 start ;;
+esac

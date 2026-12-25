@@ -1,0 +1,43 @@
+#!/bin/sh
+# nas200-ddns - Modern HTTPS DDNS updater (DuckDNS, No-IP, DynDNS, Custom URL)
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+STATE_FILE="/var/run/nas200-ddns.status"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+[ "${DDNS_ENABLED:-0}" = "1" ] || { echo "Disabled" > "$STATE_FILE"; exit 0; }
+
+RESP=""
+RC=0
+case "${DDNS_PROVIDER:-duckdns}" in
+    duckdns)
+        [ -n "${DDNS_DOMAIN:-}" ] && [ -n "${DDNS_TOKEN:-}" ] || { echo "Missing domain or token" > "$STATE_FILE"; exit 1; }
+        RESP="$(curl -fsS --max-time 15 "https://www.duckdns.org/update?domains=${DDNS_DOMAIN}&token=${DDNS_TOKEN}&ip=" 2>&1)" || RC=$?
+        ;;
+    noip)
+        [ -n "${DDNS_DOMAIN:-}" ] && [ -n "${DDNS_USER:-}" ] && [ -n "${DDNS_TOKEN:-}" ] || { echo "Missing credentials" > "$STATE_FILE"; exit 1; }
+        RESP="$(curl -fsS --max-time 15 -u "${DDNS_USER}:${DDNS_TOKEN}" -A "NAS200Basic/1.0" "https://dynupdate.no-ip.com/nic/update?hostname=${DDNS_DOMAIN}" 2>&1)" || RC=$?
+        ;;
+    dyndns)
+        [ -n "${DDNS_DOMAIN:-}" ] && [ -n "${DDNS_USER:-}" ] && [ -n "${DDNS_TOKEN:-}" ] || { echo "Missing credentials" > "$STATE_FILE"; exit 1; }
+        RESP="$(curl -fsS --max-time 15 -u "${DDNS_USER}:${DDNS_TOKEN}" -A "NAS200Basic/1.0" "https://members.dyndns.org/nic/update?hostname=${DDNS_DOMAIN}" 2>&1)" || RC=$?
+        ;;
+    custom)
+        [ -n "${DDNS_CUSTOM_URL:-}" ] || { echo "Missing custom URL" > "$STATE_FILE"; exit 1; }
+        RESP="$(curl -fsS --max-time 15 "${DDNS_CUSTOM_URL}" 2>&1)" || RC=$?
+        ;;
+    *)
+        echo "Unknown provider" > "$STATE_FILE"
+        exit 1
+        ;;
+esac
+
+TS="$(date '+%Y-%m-%d %H:%M:%S')"
+if [ "$RC" -eq 0 ]; then
+    echo "OK (${TS}): ${RESP}" > "$STATE_FILE"
+    logger -t nas200-ddns "Updated ${DDNS_PROVIDER}: ${RESP}"
+else
+    echo "Error (${TS}): ${RESP}" > "$STATE_FILE"
+    logger -t nas200-ddns "Update failed (${DDNS_PROVIDER}): ${RESP}"
+fi

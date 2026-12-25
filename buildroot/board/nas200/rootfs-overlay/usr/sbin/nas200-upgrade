@@ -1,0 +1,86 @@
+#!/bin/sh
+# nas200-upgrade - Direct 8 MiB SerComm .bin firmware verifier and safe flasher.
+# Verifies exact size (8 MiB), bzImage magic, SquashFS magic, SerComm PID footer,
+# and full MD5 checksum BEFORE erasing/flashing ONLY mtd0 (Kernel) and mtd1 (RootFS).
+# mtd2 (saved user config) and mtd3 (RedBoot + factory MAC) are NEVER modified.
+
+set -eu
+
+IMG="${1:?Usage: nas200-upgrade <firmware.bin>}"
+[ -f "$IMG" ] || { echo "File not found: ${IMG}" >&2; exit 1; }
+
+SIZE="$(wc -c < "$IMG" | tr -d ' ')"
+if [ "$SIZE" -ne 8388608 ]; then
+    echo "Invalid firmware size: ${SIZE} bytes (expected 8388608)" >&2
+    exit 1
+fi
+
+# Verify bzImage signature ("HdrS" at 0x202)
+HDRS="$(dd if="$IMG" bs=1 skip=514 count=4 2>/dev/null || true)"
+if [ "$HDRS" != "HdrS" ]; then
+    echo "Invalid kernel image (missing HdrS header)" >&2
+    exit 1
+fi
+
+# Verify SquashFS signature ("hsqs" at 0x1c0000 = 1835008)
+SQSH="$(dd if="$IMG" bs=1 skip=1835008 count=4 2>/dev/null || true)"
+if [ "$SQSH" != "hsqs" ]; then
+    echo "Invalid rootfs image (missing SquashFS magic)" >&2
+    exit 1
+fi
+
+# Verify SerComm PID tags at 0x7bffba (8126394) and 0x7bfff9 (8126457) + full 56-byte PID body
+TAG1="$(dd if="$IMG" bs=1 skip=8126394 count=7 2>/dev/null || true)"
+TAG2="$(dd if="$IMG" bs=1 skip=8126457 count=7 2>/dev/null || true)"
+if [ "$TAG1" != "sErCoMm" ] || [ "$TAG2" != "sErCoMm" ]; then
+    echo "Invalid SerComm PID footer (wrong hardware model)" >&2
+    exit 1
+fi
+if [ -f /etc/nas200-nd51.pid ]; then
+    EXPECTED_PID="$(tr -d '\r\n ' < /etc/nas200-nd51.pid | tr 'A-F' 'a-f')"
+    ACTUAL_PID="$(dd if="$IMG" bs=1 skip=8126401 count=56 2>/dev/null | od -An -tx1 | tr -d ' \n' | tr 'A-F' 'a-f')"
+    if [ "$ACTUAL_PID" != "$EXPECTED_PID" ]; then
+        echo "SerComm PID body mismatch (image is not for Linksys NAS200)" >&2
+        exit 1
+    fi
+fi
+
+# Verify MD5 stored at 0x7dffe0 (8257504), calculated with those 32 bytes zeroed
+STORED_MD5="$(dd if="$IMG" bs=1 skip=8257504 count=32 2>/dev/null || true)"
+CALC_MD5="$( {
+    dd if="$IMG" bs=65536 count=125 2>/dev/null
+    dd if="$IMG" bs=32 skip=256000 count=2047 2>/dev/null
+    dd if=/dev/zero bs=32 count=1 2>/dev/null
+    dd if="$IMG" bs=65536 skip=126 count=2 2>/dev/null
+} | md5sum | awk '{print $1}' )"
+
+if [ "$STORED_MD5" != "$CALC_MD5" ]; then
+    echo "Firmware MD5 verification failed (stored=${STORED_MD5} calc=${CALC_MD5})" >&2
+    exit 1
+fi
+
+if [ ! -c /dev/mtd0 ] || [ ! -c /dev/mtd1 ]; then
+    echo "Firmware verified OK (MD5=${CALC_MD5}), but /dev/mtd0,/dev/mtd1 are not present on this host."
+    exit 0
+fi
+
+logger -t nas200-upgrade "Verified firmware (MD5=${CALC_MD5}); flashing mtd0 + mtd1..."
+/usr/bin/nas200-led upgrading 2>/dev/null || true
+
+# Stop non-essential daemons to free RAM during flash write
+/etc/init.d/S40ksmbd stop 2>/dev/null || true
+/etc/init.d/S60cron stop 2>/dev/null || true
+
+# Flash mtd0 (Kernel: 28 * 64 KiB = 1.75 MiB)
+flash_erase /dev/mtd0 0 0
+dd if="$IMG" of=/dev/mtd0 bs=65536 count=28 conv=sync
+
+# Flash mtd1 (RootFS + PID footer: 96 * 64 KiB = 6.00 MiB)
+flash_erase /dev/mtd1 0 0
+dd if="$IMG" of=/dev/mtd1 bs=65536 skip=28 count=96 conv=sync
+
+sync
+/usr/bin/nas200-led beep2 2>/dev/null || true
+logger -t nas200-upgrade "Firmware upgrade complete; rebooting..."
+( sleep 2 && /sbin/reboot ) &
+echo "Firmware upgraded successfully (MD5=${CALC_MD5}). Rebooting..."

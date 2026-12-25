@@ -1,0 +1,13 @@
+#!/bin/sh
+# S40ksmbd: Linux in-kernel SMB2/SMB3 server (ksmbd.ko + ksmbd.mountd)
+case "$1" in
+    start)
+        /usr/sbin/nas200-smb start || true
+        ;;
+    stop)
+        /usr/sbin/nas200-smb stop || true
+        ;;
+    restart|reload)
+        /usr/sbin/nas200-smb restart || true
+        ;;
+esac

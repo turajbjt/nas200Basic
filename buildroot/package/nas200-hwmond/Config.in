@@ -1,0 +1,7 @@
+config BR2_PACKAGE_NAS200_HWMOND
+	bool "nas200-hwmond"
+	select BR2_PACKAGE_MBEDTLS
+	help
+	  Lightweight C hardware monitor, LED/fan/buzzer controller,
+	  physical button daemon, and ECDSA P-256 self-signed TLS
+	  certificate generator for the Linksys NAS200.

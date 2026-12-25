@@ -1,0 +1,73 @@
+#!/bin/sh
+# nas200-backup - One-Touch USB Copy & Scheduled Folder Backup manager
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+LOG_FILE="/var/log/nas200-backup.log"
+LOCK_FILE="/var/run/nas200-backup.lock"
+
+log() {
+    TS="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "[${TS}] $*" >> "$LOG_FILE"
+    logger -t nas200-backup "$*" 2>/dev/null || true
+}
+
+run_copy() {
+    SRC="$1"
+    DST="$2"
+    LABEL="$3"
+
+    if [ -f "$LOCK_FILE" ] && kill -0 "$(cat "$LOCK_FILE" 2>/dev/null)" 2>/dev/null; then
+        log "Backup already running; skipping ${LABEL}"
+        return 1
+    fi
+    echo $$ > "$LOCK_FILE"
+    trap 'rm -f "$LOCK_FILE"; /usr/bin/nas200-led backup_off 2>/dev/null || true' EXIT
+
+    [ -d "$SRC" ] || { log "ERROR: source not found: ${SRC}"; return 1; }
+    mkdir -p "$DST"
+
+    /usr/bin/nas200-led backup_blink 2>/dev/null || true
+    log "Starting backup '${LABEL}': ${SRC} -> ${DST}"
+    if cp -a "${SRC}/." "${DST}/" 2>>"$LOG_FILE"; then
+        sync
+        log "Completed backup '${LABEL}' successfully"
+        /usr/bin/nas200-led beep2 2>/dev/null || true
+        /usr/sbin/nas200-mail send "NAS200 Backup Complete: ${LABEL}" "Backup '${LABEL}' (${SRC} -> ${DST}) finished successfully." 2>/dev/null || true
+    else
+        log "ERROR: backup '${LABEL}' encountered errors"
+        /usr/bin/nas200-led beep3 2>/dev/null || true
+        /usr/sbin/nas200-mail send "NAS200 Backup Failed: ${LABEL}" "Backup '${LABEL}' (${SRC} -> ${DST}) reported errors." 2>/dev/null || true
+        return 1
+    fi
+}
+
+case "${1:-}" in
+    onetouch)
+        USB_SRC=""
+        for n in 1 2; do
+            if mountpoint -q "/mnt/usb/usb${n}" 2>/dev/null; then
+                USB_SRC="/mnt/usb/usb${n}"
+                break
+            fi
+        done
+        [ -n "$USB_SRC" ] || { log "One-Touch Backup pressed but no USB drive is mounted"; exit 1; }
+        # Copy into first mounted share under USB_Backup/<timestamp>
+        DEST_BASE="$(readlink -f /mnt/shares/Public 2>/dev/null || echo /mnt/volumes/disk1/Public)"
+        TS_DIR="$(date '+%Y%m%d-%H%M%S')"
+        run_copy "$USB_SRC" "${DEST_BASE}/USB_Backup/${TS_DIR}" "One-Touch USB Copy"
+        ;;
+    run)
+        ID="${2:?Usage: nas200-backup run <job-id>}"
+        LINE="$(awk -F'|' -v id="$ID" '$1==id {print; exit}' "${CFG_DIR}/backups.conf" 2>/dev/null || true)"
+        [ -n "$LINE" ] || { echo "Backup job not found: $ID" >&2; exit 1; }
+        BNAME="$(echo "$LINE" | cut -d'|' -f2)"
+        BSRC="$(echo "$LINE" | cut -d'|' -f4)"
+        BDST="$(echo "$LINE" | cut -d'|' -f5)"
+        run_copy "$BSRC" "$BDST" "$BNAME"
+        ;;
+    *)
+        echo "Usage: nas200-backup {onetouch|run <job-id>}" >&2
+        exit 1
+        ;;
+esac

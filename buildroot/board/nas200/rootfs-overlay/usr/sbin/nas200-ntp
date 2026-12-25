@@ -1,0 +1,22 @@
+#!/bin/sh
+# nas200-ntp - Sync system clock via NTP and persist to Seiko S-35390A hardware RTC
+set -eu
+
+CFG_DIR="/var/nas200/cfg"
+STATE_FILE="/var/run/nas200-ntp.status"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+if [ "${NTP_ENABLED:-1}" != "1" ] || [ -z "${NTP_SERVER:-}" ]; then
+    echo "Disabled" > "$STATE_FILE"
+    exit 0
+fi
+
+if ntpd -n -q -p "${NTP_SERVER}" >/dev/null 2>&1; then
+    [ -c /dev/rtc0 ] && hwclock -w -u 2>/dev/null || true
+    echo "Synced ($(date '+%Y-%m-%d %H:%M:%S'))" > "$STATE_FILE"
+    logger -t nas200-ntp "Clock synced with ${NTP_SERVER}"
+else
+    echo "Sync failed ($(date '+%Y-%m-%d %H:%M:%S'))" > "$STATE_FILE"
+    logger -t nas200-ntp "Failed to sync with ${NTP_SERVER}"
+    exit 1
+fi

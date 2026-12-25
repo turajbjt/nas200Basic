@@ -1,0 +1,12 @@
+# Original reference source & archives (kept untouched locally)
+nasi200-164/
+nasi200-164.bin
+nasi200-164.tar.bz2
+
+# Build outputs & caches
+out/
+dl/
+.ccache/
+*.pyc
+__pycache__/
+.DS_Store

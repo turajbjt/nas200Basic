@@ -1,0 +1,14 @@
+#!/bin/sh
+# S20storage: assemble RAID, mount SATA volumes (ext4 or stock XFS) & USB drives, bind shares
+case "$1" in
+    start)
+        /usr/sbin/nas200-storage mount-all || true
+        ;;
+    stop)
+        /usr/sbin/nas200-storage umount-all || true
+        ;;
+    restart)
+        $0 stop
+        $0 start
+        ;;
+esac

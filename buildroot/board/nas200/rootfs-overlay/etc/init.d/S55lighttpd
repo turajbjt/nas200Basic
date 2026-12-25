@@ -1,0 +1,108 @@
+#!/bin/sh
+# S50lighttpd: HTTPS-first Web Management UI + File/Media Streaming (mbedTLS)
+CFG_DIR="/var/nas200/cfg"
+[ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
+
+CONF="/var/nas200/lighttpd.conf"
+PIDFILE="/var/run/lighttpd.pid"
+
+gen_conf() {
+    mkdir -p /var/nas200/uploads /var/log/lighttpd
+    cat > "$CONF" <<EOF
+server.document-root = "/www"
+server.port = 80
+server.pid-file = "${PIDFILE}"
+server.upload-dirs = ( "/var/nas200/uploads", "/tmp" )
+server.max-request-size = 1048576
+server.stream-request-body = 2
+server.stream-response-body = 2
+server.max-connections = 32
+server.max-fds = 128
+server.errorlog-use-syslog = "enable"
+
+index-file.names = ( "index.html" )
+
+server.modules = (
+    "mod_mbedtls",
+    "mod_cgi",
+    "mod_redirect",
+    "mod_alias",
+    "mod_setenv"
+)
+
+mimetype.assign = (
+    ".html" => "text/html; charset=utf-8",
+    ".css"  => "text/css; charset=utf-8",
+    ".js"   => "application/javascript; charset=utf-8",
+    ".json" => "application/json; charset=utf-8",
+    ".svg"  => "image/svg+xml",
+    ".png"  => "image/png",
+    ".jpg"  => "image/jpeg",
+    ".jpeg" => "image/jpeg",
+    ".gif"  => "image/gif",
+    ".webp" => "image/webp",
+    ".ico"  => "image/x-icon",
+    ".mp3"  => "audio/mpeg",
+    ".flac" => "audio/flac",
+    ".ogg"  => "audio/ogg",
+    ".wav"  => "audio/wav",
+    ".m4a"  => "audio/mp4",
+    ".opus" => "audio/opus",
+    ".mp4"  => "video/mp4",
+    ".webm" => "video/webm",
+    ".txt"  => "text/plain; charset=utf-8",
+    ".pdf"  => "application/pdf",
+    ""      => "application/octet-stream"
+)
+
+setenv.add-response-header = (
+    "X-Frame-Options" => "SAMEORIGIN",
+    "X-Content-Type-Options" => "nosniff",
+    "Referrer-Policy" => "same-origin"
+)
+
+# CGI API endpoints
+\$HTTP["url"] =~ "^/cgi-bin/" {
+    cgi.assign = ( "" => "" )
+}
+
+# HTTPS listener on port 443 with ECDSA P-256 + modern TLS 1.2/1.3 via mbedTLS
+\$SERVER["socket"] == ":443" {
+    ssl.engine = "enable"
+    ssl.pemfile = "${CFG_DIR}/ssl/server.pem"
+    ssl.openssl.ssl-conf-cmd = ("MinProtocol" => "TLSv1.2")
+}
+EOF
+
+    if [ "${HTTPS_REDIRECT:-1}" = "1" ]; then
+        cat >> "$CONF" <<'EOF'
+
+# Redirect plain HTTP to HTTPS automatically
+$HTTP["scheme"] == "http" {
+    $HTTP["host"] =~ "([^:]+)(:[0-9]+)?" {
+        url.redirect = ( "^/(.*)" => "https://%1/$1" )
+    }
+}
+EOF
+    fi
+}
+
+case "$1" in
+    start)
+        gen_conf
+        lighttpd -f "$CONF"
+        logger -t nas200-web "lighttpd HTTPS server started on :443 (redirect=${HTTPS_REDIRECT:-1})"
+        ;;
+    stop)
+        if [ -f "$PIDFILE" ]; then
+            kill "$(cat "$PIDFILE")" 2>/dev/null || true
+            rm -f "$PIDFILE"
+        fi
+        killall lighttpd 2>/dev/null || true
+        ;;
+    restart)
+        $0 stop
+        sleep 1
+        $0 start
+        ;;
+esac

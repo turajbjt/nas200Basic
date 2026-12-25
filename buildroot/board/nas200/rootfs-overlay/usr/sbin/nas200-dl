@@ -1,0 +1,64 @@
+#!/bin/sh
+# nas200-dl - Modern HTTPS/HTTP/SFTP background Download Manager (powered by curl + mbedTLS)
+set -eu
+
+DL_DIR="/var/nas200/downloads"
+mkdir -p "$DL_DIR"
+
+log() { logger -t nas200-dl "$*" 2>/dev/null || true; }
+
+cmd_add() {
+    URL="${1:?URL required}"
+    DEST_DIR="${2:-/mnt/shares/Public/Downloads}"
+    case "$URL" in
+        https://*|http://*|ftp://*|ftps://*|sftp://*) ;;
+        *) echo "Unsupported URL scheme" >&2; exit 1 ;;
+    esac
+    mkdir -p "$DEST_DIR"
+    ID="$(date +%s)-$$"
+    FNAME="$(basename "${URL%%\?*}")"
+    [ -n "$FNAME" ] && [ "$FNAME" != "/" ] || FNAME="download-${ID}.bin"
+    OUT="${DEST_DIR}/${FNAME}"
+    META="${DL_DIR}/${ID}.meta"
+
+    printf 'ID=%s\nURL=%s\nOUT=%s\nSTATUS=downloading\nSTARTED=%s\n' \
+        "$ID" "$URL" "$OUT" "$(date '+%Y-%m-%d %H:%M:%S')" > "$META"
+
+    (
+        if curl -fL --retry 3 -C - --max-redirs 10 -o "$OUT" "$URL" >/dev/null 2>"${DL_DIR}/${ID}.err"; then
+            sed -i 's/^STATUS=.*/STATUS=completed/' "$META"
+            log "Download completed: ${OUT}"
+        else
+            sed -i 's/^STATUS=.*/STATUS=failed/' "$META"
+            log "Download failed: ${URL}"
+        fi
+        rm -f "${DL_DIR}/${ID}.pid"
+    ) &
+    echo $! > "${DL_DIR}/${ID}.pid"
+    echo "$ID"
+}
+
+cmd_cancel() {
+    ID="${1:?Job ID required}"
+    if [ -f "${DL_DIR}/${ID}.pid" ]; then
+        kill "$(cat "${DL_DIR}/${ID}.pid")" 2>/dev/null || true
+        rm -f "${DL_DIR}/${ID}.pid"
+    fi
+    [ -f "${DL_DIR}/${ID}.meta" ] && sed -i 's/^STATUS=.*/STATUS=cancelled/' "${DL_DIR}/${ID}.meta"
+}
+
+cmd_clear() {
+    for m in "${DL_DIR}"/*.meta; do
+        [ -f "$m" ] || continue
+        grep -q '^STATUS=downloading$' "$m" && continue
+        BASE="${m%.meta}"
+        rm -f "${BASE}.meta" "${BASE}.err" "${BASE}.pid"
+    done
+}
+
+case "${1:-}" in
+    add)    shift; cmd_add "$@" ;;
+    cancel) shift; cmd_cancel "$@" ;;
+    clear)  cmd_clear ;;
+    *)      echo "Usage: nas200-dl {add <url> [dest_dir]|cancel <id>|clear}" >&2; exit 1 ;;
+esac

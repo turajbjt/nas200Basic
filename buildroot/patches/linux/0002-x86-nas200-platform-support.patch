@@ -1,0 +1,325 @@
+From: NAS200 Basic Firmware <nas200basic@localhost>
+Subject: [PATCH 2/2] x86/platform: add Linksys NAS200 (RDC R3210) board support
+
+Registers Linksys NAS200 on-board hardware when an RDC R3210/R6030
+southbridge (PCI 17f3:6030) is detected:
+  - 8 MiB CFI NOR flash (0xff800000) with 4 stock MTD partitions (mtd3 RO)
+  - Front-panel LEDs, cooling fan (GPIO 57), and buzzer (GPIO 53) via leds-gpio
+  - Power, Reset, USB1/USB2 Eject, and One-Touch Backup buttons via gpio-keys-polled
+  - Seiko S-35390A RTC over bit-banged i2c-gpio (GPIO 15 SCL, GPIO 16 SDA)
+  - Hardware pm_power_off sequence via RDC GPIO 55 & GPIO 17
+---
+ arch/x86/Kconfig                  |  10 ++
+ arch/x86/platform/Makefile        |   1 +
+ arch/x86/platform/nas200/Makefile |   2 +
+ arch/x86/platform/nas200/nas200.c | 257 ++++++++++++++++++++++++++++++
+ 4 files changed, 270 insertions(+)
+ create mode 100644 arch/x86/platform/nas200/Makefile
+ create mode 100644 arch/x86/platform/nas200/nas200.c
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 6a5f01c..9d81a4e 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -721,6 +721,16 @@ config X86_RDC321X
+ 	  as R-8610-(G).
+ 	  If you don't have one of these chips, you should say N here.
+ 
++config NAS200_PLATFORM
++	bool "Linksys NAS200 platform support"
++	depends on X86_RDC321X && PCI
++	help
++	  Board support for the Linksys NAS200 (RDC R3210 SoC), including
++	  the 8 MiB NOR flash partition table, front-panel GPIO LEDs, fan,
++	  buzzer, physical buttons, Seiko S-35390A I2C RTC, and hardware
++	  power-off hook. Only activates when the RDC R6030 southbridge is
++	  present on PCI.
++
+ config X86_32_NON_STANDARD
+ 	bool "Support non-standard 32-bit SMP architectures"
+ 	depends on X86_32 && SMP
+diff --git a/arch/x86/platform/Makefile b/arch/x86/platform/Makefile
+index 8a9a9bb..c6473ea 100644
+--- a/arch/x86/platform/Makefile
++++ b/arch/x86/platform/Makefile
+@@ -9,6 +9,7 @@ obj-y	+= intel/
+ obj-y	+= intel-mid/
+ obj-y	+= intel-quark/
+ obj-y	+= olpc/
++obj-y	+= nas200/
+ obj-y	+= scx200/
+ obj-y	+= ts5500/
+ obj-y	+= uv/
+diff --git a/arch/x86/platform/nas200/Makefile b/arch/x86/platform/nas200/Makefile
+new file mode 100644
+index 0000000..c0f82c1
+--- /dev/null
++++ b/arch/x86/platform/nas200/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_NAS200_PLATFORM) += nas200.o
+diff --git a/arch/x86/platform/nas200/nas200.c b/arch/x86/platform/nas200/nas200.c
+new file mode 100644
+index 0000000..f28b92a
+--- /dev/null
++++ b/arch/x86/platform/nas200/nas200.c
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Linksys NAS200 (RDC R3210) platform board support.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/machine.h>
++#include <linux/gpio_keys.h>
++#include <linux/i2c.h>
++#include <linux/init.h>
++#include <linux/input.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/leds.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
++#include <linux/mtd/physmap.h>
++#include <linux/pci.h>
++#include <linux/platform_data/i2c-gpio.h>
++#include <linux/platform_device.h>
++#include <linux/reboot.h>
++
++#define RDC_VENDOR_ID		0x17f3
++#define RDC_SB_DEVICE_ID	0x6030
++
++#define RDC_GPIO_CTRL1		0x80003848U
++#define RDC_GPIO_DATA1		0x8000384cU
++#define RDC_GPIO_CTRL2		0x80003884U
++#define RDC_GPIO_DATA2		0x80003888U
++
++/* 8 MiB CFI NOR flash at 0xff800000 matching stock Linksys NAS200 layout */
++static struct mtd_partition nas200_flash_parts[] = {
++	{
++		.name		= "Kernel",
++		.offset		= 0x000000,
++		.size		= 0x1c0000,
++	},
++	{
++		.name		= "RootFS",
++		.offset		= 0x1c0000,
++		.size		= 0x600000,
++	},
++	{
++		.name		= "Config",
++		.offset		= 0x7c0000,
++		.size		= 0x020000,
++	},
++	{
++		.name		= "RedBoot",
++		.offset		= 0x7e0000,
++		.size		= 0x020000,
++		.mask_flags	= MTD_WRITEABLE, /* strictly read-only */
++	},
++};
++
++static struct physmap_flash_data nas200_flash_data = {
++	.width		= 2,
++	.nr_parts	= ARRAY_SIZE(nas200_flash_parts),
++	.parts		= nas200_flash_parts,
++};
++
++static struct resource nas200_flash_resource = {
++	.start		= 0xff800000,
++	.end		= 0xffffffff,
++	.flags		= IORESOURCE_MEM,
++};
++
++static struct platform_device nas200_flash_dev = {
++	.name		= "physmap-flash",
++	.id		= 0,
++	.dev.platform_data = &nas200_flash_data,
++	.num_resources	= 1,
++	.resource	= &nas200_flash_resource,
++};
++
++/* Front-panel LEDs, cooling fan (GPIO 57), and buzzer (GPIO 53) */
++static const struct gpio_led nas200_leds[] = {
++	{ .name = "nas200:red:status",   .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:blue:power",   .default_state = LEDS_GPIO_DEFSTATE_ON },
++	{ .name = "nas200:blue:backup",  .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:red:disk1",    .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:red:disk2",    .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:blue:usb1",    .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:blue:usb2",    .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:red:diskfull", .default_state = LEDS_GPIO_DEFSTATE_OFF },
++	{ .name = "nas200:blue:disk",    .default_trigger = "disk-activity" },
++	{ .name = "nas200:fan",          .default_state = LEDS_GPIO_DEFSTATE_ON },
++	{ .name = "nas200:buzzer",       .default_state = LEDS_GPIO_DEFSTATE_OFF },
++};
++
++static struct gpiod_lookup_table nas200_leds_gpio_table = {
++	.dev_id = "leds-gpio",
++	.table = {
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 0,  NULL, 0,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 1,  NULL, 1,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 2,  NULL, 2,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 6,  NULL, 3,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 9,  NULL, 4,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 11, NULL, 5,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 12, NULL, 6,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 13, NULL, 7,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 58, NULL, 8,  GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 57, NULL, 9,  GPIO_ACTIVE_HIGH),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 53, NULL, 10, GPIO_ACTIVE_HIGH),
++		{ },
++	},
++};
++
++static const struct gpio_led_platform_data nas200_leds_pdata = {
++	.num_leds	= ARRAY_SIZE(nas200_leds),
++	.leds		= nas200_leds,
++};
++
++static struct platform_device nas200_leds_dev = {
++	.name		= "leds-gpio",
++	.id		= -1,
++	.dev.platform_data = (void *)&nas200_leds_pdata,
++};
++
++/* Physical buttons via gpio-keys-polled (safe on RDC PIC without IRQ sharing) */
++static struct gpio_keys_button nas200_buttons[] = {
++	{
++		.desc			= "power",
++		.type			= EV_KEY,
++		.code			= KEY_POWER,
++		.debounce_interval	= 50,
++	},
++	{
++		.desc			= "reset",
++		.type			= EV_KEY,
++		.code			= KEY_RESTART,
++		.debounce_interval	= 50,
++	},
++	{
++		.desc			= "usb1_eject",
++		.type			= EV_KEY,
++		.code			= KEY_EJECTCD,
++		.debounce_interval	= 50,
++	},
++	{
++		.desc			= "usb2_eject",
++		.type			= EV_KEY,
++		.code			= KEY_EJECTCLOSECD,
++		.debounce_interval	= 50,
++	},
++	{
++		.desc			= "backup",
++		.type			= EV_KEY,
++		.code			= KEY_COPY,
++		.debounce_interval	= 50,
++	},
++};
++
++static struct gpiod_lookup_table nas200_buttons_gpio_table = {
++	.dev_id = "gpio-keys-polled",
++	.table = {
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 3,  NULL, 0, GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 5,  NULL, 1, GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 14, NULL, 2, GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 54, NULL, 3, GPIO_ACTIVE_LOW),
++		GPIO_LOOKUP_IDX("rdc321x-gpio", 56, NULL, 4, GPIO_ACTIVE_LOW),
++		{ },
++	},
++};
++
++static struct gpio_keys_platform_data nas200_buttons_pdata = {
++	.buttons	= nas200_buttons,
++	.nbuttons	= ARRAY_SIZE(nas200_buttons),
++	.poll_interval	= 100,
++	.name		= "nas200-buttons",
++};
++
++static struct platform_device nas200_buttons_dev = {
++	.name		= "gpio-keys-polled",
++	.id		= -1,
++	.dev.platform_data = &nas200_buttons_pdata,
++};
++
++/* Seiko S-35390A RTC over bit-banged I2C on GPIO 15 (SCL) & GPIO 16 (SDA) */
++static struct i2c_gpio_platform_data nas200_i2c_pdata = {
++	.udelay		= 5,
++};
++
++static struct gpiod_lookup_table nas200_i2c_gpio_table = {
++	.dev_id = "i2c-gpio.0",
++	.table = {
++		GPIO_LOOKUP("rdc321x-gpio", 16, "sda", GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN),
++		GPIO_LOOKUP("rdc321x-gpio", 15, "scl", GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN),
++		{ },
++	},
++};
++
++static struct platform_device nas200_i2c_dev = {
++	.name		= "i2c-gpio",
++	.id		= 0,
++	.dev.platform_data = &nas200_i2c_pdata,
++};
++
++static struct i2c_board_info nas200_i2c_devices[] __initdata = {
++	{
++		I2C_BOARD_INFO("s35390a", 0x30),
++	},
++};
++
++/* Hardware power-off sequence verified from stock NAS200 Set_Led power_off */
++static void nas200_power_off(void)
++{
++	u32 val;
++
++	/* Enable and assert GPIO 55 (bit 23 of bank 2) */
++	outl(RDC_GPIO_CTRL2, 0xcf8);
++	val = inl(0xcfc) | (1U << 23);
++	outl(val, 0xcfc);
++	outl(RDC_GPIO_DATA2, 0xcf8);
++	val = inl(0xcfc) | (1U << 23);
++	outl(val, 0xcfc);
++
++	/* Pulse GPIO 17 (bit 17 of bank 1) low then high to cut power rail */
++	outl(RDC_GPIO_CTRL1, 0xcf8);
++	val = inl(0xcfc) | (1U << 17);
++	outl(val, 0xcfc);
++	outl(RDC_GPIO_DATA1, 0xcf8);
++	outl(0, 0xcfc);
++	mdelay(10);
++	outl(1U << 17, 0xcfc);
++
++	while (1)
++		cpu_relax();
++}
++
++static int __init nas200_platform_init(void)
++{
++	struct pci_dev *sb;
++
++	sb = pci_get_device(RDC_VENDOR_ID, RDC_SB_DEVICE_ID, NULL);
++	if (!sb)
++		return 0;
++	pci_dev_put(sb);
++
++	pr_info("nas200: Linksys NAS200 (RDC R3210) detected, registering board devices\n");
++
++	pm_power_off = nas200_power_off;
++
++	gpiod_add_lookup_table(&nas200_leds_gpio_table);
++	gpiod_add_lookup_table(&nas200_buttons_gpio_table);
++	gpiod_add_lookup_table(&nas200_i2c_gpio_table);
++
++	i2c_register_board_info(0, nas200_i2c_devices, ARRAY_SIZE(nas200_i2c_devices));
++
++	platform_device_register(&nas200_flash_dev);
++	platform_device_register(&nas200_i2c_dev);
++	platform_device_register(&nas200_leds_dev);
++	platform_device_register(&nas200_buttons_dev);
++
++	return 0;
++}
++late_initcall(nas200_platform_init);
+-- 
+2.39.0

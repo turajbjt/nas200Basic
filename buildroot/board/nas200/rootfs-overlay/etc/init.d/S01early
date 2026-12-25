@@ -1,0 +1,38 @@
+#!/bin/sh
+# S01early: mounts, 16 MiB ZRAM swap, syslog, sysctl, mdev, booting LED
+case "$1" in
+    start)
+        mount -t tmpfs -o mode=1777,size=14M tmpfs /tmp 2>/dev/null || true
+        mount -t tmpfs -o mode=0755,size=4M tmpfs /var 2>/dev/null || true
+        mount -t tmpfs -o mode=0755,size=2M tmpfs /run 2>/dev/null || true
+        mount -t tmpfs -o mode=0755,size=256K tmpfs /mnt 2>/dev/null || true
+        mkdir -p /var/log /var/run /var/lock /var/tmp /var/nas200/uploads /var/nas200/cfg/ssh /mnt/volumes /mnt/usb /mnt/shares
+
+        # Load hardware, network, storage, ZRAM, and USB modules
+        for mod in r6040 ne2k-pci sata_sil i2c-gpio rtc-s35390a leds-gpio ledtrig-timer \
+                   gpio_keys_polled rdc321x_wdt zram ehci-pci ohci-pci uhci-hcd usb-storage af_packet; do
+            modprobe "$mod" 2>/dev/null || true
+        done
+
+        # Enable 16 MiB ZRAM compressed swap for 32 MB RAM headroom
+        if [ -b /dev/zram0 ]; then
+            echo 16777216 > /sys/block/zram0/disksize 2>/dev/null || true
+            mkswap /dev/zram0 >/dev/null 2>&1 || true
+            swapon /dev/zram0 2>/dev/null || true
+        fi
+
+        sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
+
+        mdev -s
+        mdev -d 2>/dev/null || true
+
+        syslogd -s 128 -b 2 -O /var/log/messages
+        klogd
+
+        /usr/bin/nas200-led booting 2>/dev/null || true
+        /usr/bin/nas200-led fan_on 2>/dev/null || true
+        ;;
+    stop)
+        killall klogd syslogd 2>/dev/null || true
+        ;;
+esac
