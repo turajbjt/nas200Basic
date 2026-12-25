@@ -5,18 +5,47 @@ set -eu
 CFG_DIR="/var/nas200/cfg"
 [ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
 
+is_safe_host() {
+    case "$1" in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+        *) [ "${#1}" -le 253 ] ;;
+    esac
+}
+
+is_safe_email() {
+    case "$1" in
+        ""|*[!A-Za-z0-9._%+-@]*) return 1 ;;
+        *@*) [ "${#1}" -le 128 ] ;;
+        *) return 1 ;;
+    esac
+}
+
 send_mail() {
-    SUBJ="${1:?Subject required}"
+    SUBJ="$(printf '%s' "${1:?Subject required}" | tr -d '\r\n')"
     BODY="${2:?Body required}"
     FORCE="${3:-0}"
 
     if [ "$FORCE" != "1" ] && [ "${SMTP_ENABLED:-0}" != "1" ]; then
         return 0
     fi
-    [ -n "${SMTP_HOST:-}" ] && [ -n "${SMTP_TO:-}" ] || { echo "SMTP host or recipient not configured" >&2; return 1; }
+    if ! is_safe_host "${SMTP_HOST:-}" || ! is_safe_email "${SMTP_TO:-}"; then
+        echo "SMTP host or recipient not configured or invalid" >&2
+        return 1
+    fi
 
     FROM="${SMTP_FROM:-${SMTP_USER:-nas200@localhost}}"
+    if ! is_safe_email "$FROM"; then
+        FROM="nas200@localhost"
+    fi
+
     PORT="${SMTP_PORT:-587}"
+    case "$PORT" in
+        *[!0-9]*|"") PORT=587 ;;
+    esac
+    if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+        PORT=587
+    fi
+
     case "${SMTP_TLS:-starttls}" in
         smtps)    PROTO="smtps"; TLS_OPT="" ;;
         starttls) PROTO="smtp";  TLS_OPT="--ssl-reqd" ;;
@@ -24,6 +53,10 @@ send_mail() {
     esac
 
     TMP_MSG="/tmp/.mail.$$.txt"
+    TMP_CFG="/tmp/.mail.$$.cfg"
+    trap 'rm -f "$TMP_MSG" "$TMP_CFG"' EXIT
+    umask 077
+
     cat > "$TMP_MSG" <<EOF
 From: ${FROM}
 To: ${SMTP_TO}
@@ -33,20 +66,33 @@ Date: $(date -R 2>/dev/null || date)
 ${BODY}
 EOF
 
-    AUTH_ARGS=""
+    : > "$TMP_CFG"
+    chmod 0600 "$TMP_CFG"
     if [ -n "${SMTP_USER:-}" ]; then
-        AUTH_ARGS="-u ${SMTP_USER}:${SMTP_PASS:-}"
+        U_ESC="$(printf '%s' "${SMTP_USER}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        P_ESC="$(printf '%s' "${SMTP_PASS:-}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        printf 'user = "%s:%s"\n' "$U_ESC" "$P_ESC" > "$TMP_CFG"
     fi
 
-    # shellcheck disable=SC2086
-    if curl -fsS --max-time 20 ${TLS_OPT} --url "${PROTO}://${SMTP_HOST}:${PORT}" \
+    RC=0
+    if [ -n "$TLS_OPT" ]; then
+        curl -fsS --proto '=smtp,smtps' --max-time 20 "$TLS_OPT" \
+            -K "$TMP_CFG" --url "${PROTO}://${SMTP_HOST}:${PORT}" \
             --mail-from "${FROM}" --mail-rcpt "${SMTP_TO}" \
-            ${AUTH_ARGS} --upload-file "$TMP_MSG" >/dev/null 2>&1; then
-        rm -f "$TMP_MSG"
+            --upload-file "$TMP_MSG" >/dev/null 2>&1 || RC=$?
+    else
+        curl -fsS --proto '=smtp,smtps' --max-time 20 \
+            -K "$TMP_CFG" --url "${PROTO}://${SMTP_HOST}:${PORT}" \
+            --mail-from "${FROM}" --mail-rcpt "${SMTP_TO}" \
+            --upload-file "$TMP_MSG" >/dev/null 2>&1 || RC=$?
+    fi
+
+    rm -f "$TMP_MSG" "$TMP_CFG"
+    trap - EXIT
+    if [ "$RC" -eq 0 ]; then
         logger -t nas200-mail "Sent alert: ${SUBJ}"
         return 0
     else
-        rm -f "$TMP_MSG"
         logger -t nas200-mail "Failed to send alert: ${SUBJ}"
         return 1
     fi

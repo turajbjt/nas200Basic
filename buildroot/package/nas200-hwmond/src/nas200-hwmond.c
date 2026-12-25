@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,10 +31,30 @@ static void handle_sig(int sig) {
     g_running = 0;
 }
 
-static void run_helper(const char *cmd) {
-    int rc = system(cmd);
-    if (rc != 0)
-        syslog(LOG_WARNING, "command '%s' exited with status %d", cmd, rc);
+static int run_argv(char *const argv[], int wait_child) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        syslog(LOG_WARNING, "fork() failed for %s: %s", argv[0], strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    if (!wait_child)
+        return 0;
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR)
+            continue;
+        return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        syslog(LOG_WARNING, "command '%s' exited abnormally (status=%d)", argv[0], status);
+        return -1;
+    }
+    return 0;
 }
 
 static int open_button_device(void) {
@@ -46,8 +68,10 @@ static int open_button_device(void) {
         if (strncmp(ent->d_name, "event", 5) != 0)
             continue;
         char path[64];
-        snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
-        int cfd = open(path, O_RDONLY | O_NONBLOCK);
+        int n = snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(path))
+            continue;
+        int cfd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (cfd < 0)
             continue;
         char name[128] = {0};
@@ -65,8 +89,21 @@ static int open_button_device(void) {
 }
 
 int main(void) {
-    signal(SIGTERM, handle_sig);
-    signal(SIGINT, handle_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    /* Auto-reap detached helper children (USB eject / one-touch backup) */
+    struct sigaction sa_chld;
+    memset(&sa_chld, 0, sizeof(sa_chld));
+    sa_chld.sa_handler = SIG_IGN;
+    sa_chld.sa_flags = SA_NOCLDWAIT;
+    sigemptyset(&sa_chld.sa_mask);
+    sigaction(SIGCHLD, &sa_chld, NULL);
+
     openlog("nas200-hwmond", LOG_PID, LOG_DAEMON);
 
     int fd = open_button_device();
@@ -92,8 +129,12 @@ int main(void) {
         if (reset_down_at > 0 && (time(NULL) - reset_down_at) >= 5) {
             syslog(LOG_WARNING, "Reset button held >= 5s: restoring factory defaults");
             reset_down_at = 0;
-            run_helper("/usr/bin/nas200-led beep3");
-            run_helper("/usr/sbin/nas200-cfg reset && /sbin/reboot");
+            char *beep_cmd[] = { "/usr/bin/nas200-led", "beep3", NULL };
+            char *reset_cmd[] = { "/usr/sbin/nas200-cfg", "reset", NULL };
+            char *reboot_cmd[] = { "/sbin/reboot", NULL };
+            run_argv(beep_cmd, 1);
+            if (run_argv(reset_cmd, 1) == 0)
+                run_argv(reboot_cmd, 1);
             continue;
         }
 
@@ -113,24 +154,34 @@ int main(void) {
                 }
             } else if (ev.value == 1) {
                 switch (ev.code) {
-                case KEY_POWER:
+                case KEY_POWER: {
                     syslog(LOG_NOTICE, "Power button pressed: initiating graceful poweroff");
-                    run_helper("/usr/bin/nas200-led beep2");
-                    run_helper("/usr/bin/nas200-led shutdown");
-                    run_helper("/sbin/poweroff");
+                    char *beep_cmd[] = { "/usr/bin/nas200-led", "beep2", NULL };
+                    char *led_cmd[] = { "/usr/bin/nas200-led", "shutdown", NULL };
+                    char *pwr_cmd[] = { "/sbin/poweroff", NULL };
+                    run_argv(beep_cmd, 1);
+                    run_argv(led_cmd, 1);
+                    run_argv(pwr_cmd, 1);
                     break;
-                case KEY_EJECTCD:
+                }
+                case KEY_EJECTCD: {
                     syslog(LOG_INFO, "USB 1 eject button pressed");
-                    run_helper("/usr/sbin/nas200-usb eject 1 &");
+                    char *ej1_cmd[] = { "/usr/sbin/nas200-usb", "eject", "1", NULL };
+                    run_argv(ej1_cmd, 0);
                     break;
-                case KEY_EJECTCLOSECD:
+                }
+                case KEY_EJECTCLOSECD: {
                     syslog(LOG_INFO, "USB 2 eject button pressed");
-                    run_helper("/usr/sbin/nas200-usb eject 2 &");
+                    char *ej2_cmd[] = { "/usr/sbin/nas200-usb", "eject", "2", NULL };
+                    run_argv(ej2_cmd, 0);
                     break;
-                case KEY_COPY:
+                }
+                case KEY_COPY: {
                     syslog(LOG_INFO, "One-Touch Backup button pressed");
-                    run_helper("/usr/sbin/nas200-backup onetouch &");
+                    char *bkp_cmd[] = { "/usr/sbin/nas200-backup", "onetouch", NULL };
+                    run_argv(bkp_cmd, 0);
                     break;
+                }
                 default:
                     break;
                 }

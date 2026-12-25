@@ -92,6 +92,25 @@ sync_auth_to_etc() {
     done
 }
 
+verify_archive_safe() {
+    ARCHIVE="$1"
+    LIST="$(tar -tzf "$ARCHIVE" 2>/dev/null)" || return 1
+    [ -n "$LIST" ] || return 1
+    # Reject absolute paths, parent traversal, or unexpected control characters
+    printf '%s\n' "$LIST" | while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        case "$entry" in
+            /*|..|../*|*/..|*/../*) return 1 ;;
+        esac
+    done || return 1
+    # Reject symlinks/hardlinks/device nodes in verbose listing
+    VLIST="$(tar -tvzf "$ARCHIVE" 2>/dev/null)" || return 1
+    if printf '%s\n' "$VLIST" | grep -qE '^[lcbph]'; then
+        return 1
+    fi
+    return 0
+}
+
 read_blob() {
     SRC="$1"
     MAGIC="$(dd if="$SRC" bs=1 count=4 2>/dev/null || true)"
@@ -108,6 +127,12 @@ read_blob() {
     if [ "$STORED_HASH" != "$CALC_HASH" ]; then
         rm -f "$TMP_TGZ"
         log "Config checksum mismatch (stored=$STORED_HASH calc=$CALC_HASH)"
+        return 1
+    fi
+
+    if ! verify_archive_safe "$TMP_TGZ"; then
+        rm -f "$TMP_TGZ"
+        log "Config archive failed path/type safety check"
         return 1
     fi
 
@@ -152,10 +177,11 @@ cmd_save() {
 
     TMP_TGZ="/tmp/.cfg_save.$$.tgz"
     TMP_BLOB="/tmp/.cfg_save.$$.bin"
+    trap 'rm -f "$TMP_TGZ" "$TMP_BLOB"' EXIT
+    umask 077
     tar -czf "$TMP_TGZ" -C "${CFG_DIR}" .
-    LEN="$(wc -c < "$TMP_TGZ" | tr -d ' ')"
+    LEN="$(stat -c '%s' "$TMP_TGZ" 2>/dev/null || wc -c < "$TMP_TGZ" | tr -d ' ')"
     if [ "$LEN" -gt "$MAX_PAYLOAD" ]; then
-        rm -f "$TMP_TGZ"
         log "ERROR: config archive too large (${LEN} > ${MAX_PAYLOAD} bytes)"
         return 1
     fi
@@ -181,6 +207,7 @@ cmd_save() {
         log "Saved persistent config to ${FALLBACK_IMG} (${LEN} bytes)"
     fi
     rm -f "$TMP_BLOB"
+    trap - EXIT
 }
 
 cmd_reset() {
@@ -195,20 +222,37 @@ cmd_reset() {
 
 cmd_backup() {
     OUT="${1:?Usage: nas200-cfg backup <output.tar.gz>}"
+    umask 077
     tar -czf "$OUT" -C "${CFG_DIR}" .
 }
 
 cmd_restore() {
     IN="${1:?Usage: nas200-cfg restore <input.tar.gz>}"
+    [ -f "$IN" ] && [ ! -L "$IN" ] || { echo "Invalid configuration file" >&2; return 1; }
+    FSIZE="$(stat -c '%s' "$IN" 2>/dev/null || echo 0)"
+    if [ "$FSIZE" -le 16 ] || [ "$FSIZE" -gt "$MAX_PAYLOAD" ]; then
+        echo "Configuration archive size out of bounds" >&2
+        return 1
+    fi
+    if ! verify_archive_safe "$IN"; then
+        echo "Configuration archive contains unsafe paths or file types" >&2
+        return 1
+    fi
     TMP_CHK="/tmp/.cfg_chk.$$"
+    trap 'rm -rf "$TMP_CHK"' EXIT
+    umask 077
     mkdir -p "$TMP_CHK"
-    if ! tar -xzf "$IN" -C "$TMP_CHK" 2>/dev/null || [ ! -f "${TMP_CHK}/system.conf" ]; then
-        rm -rf "$TMP_CHK"
+    if ! tar -xzf "$IN" -C "$TMP_CHK" 2>/dev/null || [ ! -f "${TMP_CHK}/system.conf" ] || [ -L "${TMP_CHK}/system.conf" ]; then
         echo "Invalid configuration archive" >&2
+        return 1
+    fi
+    if [ -n "$(find "$TMP_CHK" -type l 2>/dev/null)" ]; then
+        echo "Configuration archive contains disallowed symlinks" >&2
         return 1
     fi
     rm -rf "${CFG_DIR}"
     mv "$TMP_CHK" "${CFG_DIR}"
+    trap - EXIT
     cmd_save
 }
 

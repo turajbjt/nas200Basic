@@ -4,7 +4,7 @@ set -eu
 
 CFG_DIR="/var/nas200/cfg"
 LOG_FILE="/var/log/nas200-backup.log"
-LOCK_FILE="/var/run/nas200-backup.lock"
+LOCK_DIR="/var/run/nas200-backup.lock"
 
 log() {
     TS="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -12,17 +12,38 @@ log() {
     logger -t nas200-backup "$*" 2>/dev/null || true
 }
 
+is_allowed_path() {
+    case "$1" in
+        /mnt/shares/*|/mnt/volumes/*|/mnt/usb/*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *..*) return 1 ;;
+    esac
+    return 0
+}
+
 run_copy() {
     SRC="$1"
     DST="$2"
     LABEL="$3"
 
-    if [ -f "$LOCK_FILE" ] && kill -0 "$(cat "$LOCK_FILE" 2>/dev/null)" 2>/dev/null; then
-        log "Backup already running; skipping ${LABEL}"
+    if ! is_allowed_path "$SRC" || ! is_allowed_path "$DST"; then
+        log "ERROR: disallowed backup path (${SRC} -> ${DST})"
         return 1
     fi
-    echo $$ > "$LOCK_FILE"
-    trap 'rm -f "$LOCK_FILE"; /usr/bin/nas200-led backup_off 2>/dev/null || true' EXIT
+
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        OLD_PID="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            log "Backup already running; skipping ${LABEL}"
+            return 1
+        fi
+        rm -rf "$LOCK_DIR"
+        mkdir "$LOCK_DIR" 2>/dev/null || { log "Backup already running; skipping ${LABEL}"; return 1; }
+    fi
+    echo "$$" > "${LOCK_DIR}/pid"
+    trap 'rm -rf "$LOCK_DIR"; /usr/bin/nas200-led backup_off 2>/dev/null || true' EXIT
 
     [ -d "$SRC" ] || { log "ERROR: source not found: ${SRC}"; return 1; }
     mkdir -p "$DST"
@@ -59,6 +80,9 @@ case "${1:-}" in
         ;;
     run)
         ID="${2:?Usage: nas200-backup run <job-id>}"
+        case "$ID" in
+            *[!0-9]*|"") echo "Invalid backup job ID" >&2; exit 1 ;;
+        esac
         LINE="$(awk -F'|' -v id="$ID" '$1==id {print; exit}' "${CFG_DIR}/backups.conf" 2>/dev/null || true)"
         [ -n "$LINE" ] || { echo "Backup job not found: $ID" >&2; exit 1; }
         BNAME="$(echo "$LINE" | cut -d'|' -f2)"

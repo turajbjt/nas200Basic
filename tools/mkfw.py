@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import os
 import sys
+import tempfile
 
 IMAGE_SIZE = 0x800000  # 8 MiB
 
@@ -37,6 +38,19 @@ REDBOOT_SIZE = 0x20000  # 131,072 bytes (128 KiB)
 SERCOMM_TAG = b"sErCoMm"
 
 
+def _read_bounded(path: str, max_bytes: int, label: str) -> bytes:
+    size = os.path.getsize(path)
+    if size == 0 or size > max_bytes:
+        raise ValueError(
+            f"{label} size {size} bytes invalid (must be 1..{max_bytes} bytes)"
+        )
+    with open(path, "rb") as f:
+        data = f.read(max_bytes + 1)
+    if len(data) != size or len(data) > max_bytes:
+        raise ValueError(f"{label} size changed or exceeds {max_bytes} bytes")
+    return data
+
+
 def build_pid_footer(pid_path: str) -> bytes:
     with open(pid_path, "r", encoding="ascii") as f:
         hex_str = f.read().strip()
@@ -44,7 +58,8 @@ def build_pid_footer(pid_path: str) -> bytes:
         raise ValueError(f"Expected 112 hex chars in PID file, got {len(hex_str)}")
     raw_pid = bytes.fromhex(hex_str)
     footer = SERCOMM_TAG + raw_pid + SERCOMM_TAG
-    assert len(footer) == PID_SIZE
+    if len(footer) != PID_SIZE:
+        raise ValueError(f"Unexpected PID footer size: {len(footer)}")
     return footer
 
 
@@ -65,32 +80,16 @@ def pack_firmware(
     pid_path: str,
     output_path: str,
 ) -> dict[str, int | str]:
-    with open(kernel_path, "rb") as f:
-        kernel = f.read()
-    with open(rootfs_path, "rb") as f:
-        rootfs = f.read()
-    with open(redboot_path, "rb") as f:
-        redboot = f.read()
-    pid_footer = build_pid_footer(pid_path)
-
-    if len(kernel) == 0 or len(kernel) > KERNEL_MAX_SIZE:
-        raise ValueError(
-            f"Kernel size {len(kernel)} bytes exceeds mtd0 limit ({KERNEL_MAX_SIZE} bytes)"
-        )
+    kernel = _read_bounded(kernel_path, KERNEL_MAX_SIZE, "Kernel")
     if kernel[0x202:0x206] != b"HdrS":
         raise ValueError("Kernel image missing x86 bzImage 'HdrS' signature at 0x202")
 
-    if len(rootfs) == 0 or len(rootfs) > ROOTFS_MAX_SIZE:
-        raise ValueError(
-            f"Rootfs size {len(rootfs)} bytes exceeds mtd1 limit ({ROOTFS_MAX_SIZE} bytes)"
-        )
+    rootfs = _read_bounded(rootfs_path, ROOTFS_MAX_SIZE, "Rootfs")
     if rootfs[:4] != b"hsqs":
         raise ValueError("Rootfs image missing little-endian SquashFS 'hsqs' magic")
 
-    if len(redboot) > REDBOOT_SIZE or len(redboot) == 0:
-        raise ValueError(
-            f"RedBoot size {len(redboot)} bytes invalid (max {REDBOOT_SIZE} bytes)"
-        )
+    redboot = _read_bounded(redboot_path, REDBOOT_SIZE, "RedBoot")
+    pid_footer = build_pid_footer(pid_path)
 
     buf = bytearray(IMAGE_SIZE)
     buf[KERNEL_OFFSET : KERNEL_OFFSET + len(kernel)] = kernel
@@ -101,9 +100,21 @@ def pack_firmware(
     md5_ascii = compute_image_md5(buf)
     buf[MD5_OFFSET : MD5_OFFSET + MD5_SIZE] = md5_ascii
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with open(output_path, "wb") as f:
-        f.write(buf)
+    out_abs = os.path.abspath(output_path)
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".mkfw.", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(buf)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out_abs)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
     return {
         "image_size": IMAGE_SIZE,
@@ -116,9 +127,12 @@ def pack_firmware(
 
 
 def verify_firmware(image_path: str, pid_path: str | None = None) -> dict[str, str | int]:
-    with open(image_path, "rb") as f:
-        data = f.read()
+    size = os.path.getsize(image_path)
+    if size != IMAGE_SIZE:
+        raise ValueError(f"Invalid image size: {size} (expected {IMAGE_SIZE})")
 
+    with open(image_path, "rb") as f:
+        data = f.read(IMAGE_SIZE + 1)
     if len(data) != IMAGE_SIZE:
         raise ValueError(f"Invalid image size: {len(data)} (expected {IMAGE_SIZE})")
 

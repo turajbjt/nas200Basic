@@ -1,5 +1,5 @@
 #!/bin/sh
-# S50lighttpd: HTTPS-first Web Management UI + File/Media Streaming (mbedTLS)
+# S55lighttpd: HTTPS-first Web Management UI + File/Media Streaming (mbedTLS)
 CFG_DIR="/var/nas200/cfg"
 [ -f "${CFG_DIR}/system.conf" ] && . "${CFG_DIR}/system.conf"
 
@@ -56,9 +56,10 @@ mimetype.assign = (
 )
 
 setenv.add-response-header = (
-    "X-Frame-Options" => "SAMEORIGIN",
+    "X-Frame-Options" => "DENY",
     "X-Content-Type-Options" => "nosniff",
-    "Referrer-Policy" => "same-origin"
+    "Referrer-Policy" => "no-referrer",
+    "Content-Security-Policy" => "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 )
 
 # CGI API endpoints

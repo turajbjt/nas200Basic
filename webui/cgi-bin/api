@@ -14,14 +14,18 @@ mkdir -p "$SESS_DIR"
 # --- Helpers ---
 
 json_esc() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s/\r//g' | awk '{printf "%s%s", (NR>1?"\\n":""), $0}'
+    # Strip raw control bytes except TAB (0x09) and LF (0x0a), then escape JSON specials
+    printf '%s' "$1" \
+        | tr -d '\000-\010\013-\037\177' \
+        | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' \
+        | awk '{printf "%s%s", (NR>1?"\\n":""), $0}'
 }
 
 send_json() {
     STATUS="${1:-200 OK}"
     BODY="${2:-}"
     [ -n "$BODY" ] || BODY="{}"
-    printf 'Status: %s\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n%s\n' "$STATUS" "$BODY"
+    printf 'Status: %s\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n%s\n' "$STATUS" "$BODY"
     exit 0
 }
 
@@ -31,7 +35,7 @@ send_err() {
     send_json "$CODE" "{\"ok\":false,\"error\":\"${MSG}\"}"
 }
 
-urldecode() {
+urldecode_multiline() {
     printf '%s' "$1" | awk '
     BEGIN {
         for (i = 0; i < 256; i++) hex[sprintf("%02x", i)] = hex[sprintf("%02X", i)] = sprintf("%c", i)
@@ -49,7 +53,12 @@ urldecode() {
             out = out c
         }
         printf "%s", out
-    }'
+    }' | tr -d '\000-\010\013-\014\016-\037\177'
+}
+
+urldecode() {
+    # Single-line decode: strip all control bytes including CR/LF
+    urldecode_multiline "$1" | tr -d '\r\n'
 }
 
 get_qs() {
@@ -61,25 +70,217 @@ get_qs() {
 POST_BODY=""
 read_post_body() {
     LEN="${CONTENT_LENGTH:-0}"
-    if [ "$LEN" -gt 0 ] && [ "$LEN" -le 131072 ]; then
+    case "$LEN" in
+        *[!0-9]*|"") LEN=0 ;;
+    esac
+    if [ "$LEN" -gt 131072 ]; then
+        send_err "413 Payload Too Large" "Request body exceeds limit"
+    fi
+    if [ "$LEN" -gt 0 ]; then
         POST_BODY="$(dd bs=1 count="$LEN" 2>/dev/null || true)"
     fi
 }
 
-get_post() {
+get_post_raw() {
     KEY="$1"
-    RAW="$(printf '%s' "$POST_BODY" | tr '&' '\n' | awk -F= -v k="$KEY" '$1==k {print substr($0, length(k)+2); exit}')"
-    urldecode "$RAW"
+    printf '%s' "$POST_BODY" | tr '&' '\n' | awk -F= -v k="$KEY" '$1==k {print substr($0, length(k)+2); exit}'
 }
 
-safe_ident() {
-    # Allow only alphanumeric, dash, underscore, dot
-    printf '%s' "$1" | tr -cd 'A-Za-z0-9._-'
+get_post() {
+    urldecode "$(get_post_raw "$1")"
+}
+
+get_post_multiline() {
+    urldecode_multiline "$(get_post_raw "$1")"
+}
+
+has_post_key() {
+    printf '%s' "$POST_BODY" | tr '&' '\n' | grep -q "^${1}="
+}
+
+# --- Strict Input Validators ---
+
+is_bool() {
+    [ "$1" = "0" ] || [ "$1" = "1" ]
+}
+
+is_uint_range() {
+    VAL="$1"; MIN="$2"; MAX="$3"
+    case "$VAL" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    # Reject leading zeros (except "0") to avoid octal ambiguity
+    case "$VAL" in
+        0?*) return 1 ;;
+    esac
+    [ "$VAL" -ge "$MIN" ] && [ "$VAL" -le "$MAX" ]
+}
+
+is_ipv4() {
+    IP="$1"
+    [ -n "$IP" ] || return 1
+    case "$IP" in
+        *[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    OLD_IFS="$IFS"
+    IFS='.'
+    # shellcheck disable=SC2086
+    set -- $IP
+    IFS="$OLD_IFS"
+    [ "$#" -eq 4 ] || return 1
+    for oct in "$1" "$2" "$3" "$4"; do
+        is_uint_range "$oct" 0 255 || return 1
+    done
+    return 0
+}
+
+is_hostname() {
+    H="$1"
+    [ "${#H}" -ge 1 ] && [ "${#H}" -le 63 ] || return 1
+    case "$H" in
+        -*|*-|*[!A-Za-z0-9-]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_domain() {
+    D="$1"
+    [ "${#D}" -ge 1 ] && [ "${#D}" -le 253 ] || return 1
+    case "$D" in
+        .*|*.|*..*|-*|*-|*[!A-Za-z0-9.-]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_workgroup() {
+    W="$1"
+    [ "${#W}" -ge 1 ] && [ "${#W}" -le 15 ] || return 1
+    case "$W" in
+        -*|*[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_safe_ident() {
+    V="$1"; MIN="${2:-1}"; MAX="${3:-32}"
+    [ "${#V}" -ge "$MIN" ] && [ "${#V}" -le "$MAX" ] || return 1
+    case "$V" in
+        -*|.|..|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_safe_filename() {
+    N="$1"
+    [ "${#N}" -ge 1 ] && [ "${#N}" -le 180 ] || return 1
+    case "$N" in
+        .|..|-*|*/*|*\\*) return 1 ;;
+    esac
+    if printf '%s' "$N" | grep -q '[[:cntrl:]]'; then
+        return 1
+    fi
+    return 0
+}
+
+is_email() {
+    E="$1"
+    [ "${#E}" -ge 3 ] && [ "${#E}" -le 128 ] || return 1
+    case "$E" in
+        *@*@*|@*|*@|*[!A-Za-z0-9._%+-@]*) return 1 ;;
+        *@*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_safe_tz() {
+    T="$1"
+    [ "${#T}" -ge 1 ] && [ "${#T}" -le 64 ] || return 1
+    case "$T" in
+        *[!A-Za-z0-9:+/.,_-]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_cron_schedule() {
+    S="$1"
+    [ "${#S}" -ge 9 ] && [ "${#S}" -le 64 ] || return 1
+    OLD_IFS="$IFS"
+    IFS=' '
+    # shellcheck disable=SC2086
+    set -- $S
+    IFS="$OLD_IFS"
+    [ "$#" -eq 5 ] || return 1
+    for fld in "$1" "$2" "$3" "$4" "$5"; do
+        case "$fld" in
+            ""|*[!0-9*,/-]*) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+is_allowed_mnt_path() {
+    P="$1"
+    [ "${#P}" -ge 6 ] && [ "${#P}" -le 256 ] || return 1
+    case "$P" in
+        /mnt/shares/*|/mnt/volumes/*|/mnt/usb/*) ;;
+        *) return 1 ;;
+    esac
+    case "$P" in
+        *..*|*\|*|*\`*|*\$*|*\"*|*\\*) return 1 ;;
+    esac
+    return 0
+}
+
+validate_ssh_keys() {
+    RAW="$1"
+    [ "${#RAW}" -le 16384 ] || return 1
+    TMP_KEYS="/tmp/.sshk.$$"
+    : > "$TMP_KEYS"
+    COUNT=0
+    OK=1
+    printf '%s\n' "$RAW" > "${TMP_KEYS}.in"
+    while IFS= read -r line; do
+        line="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        [ -z "$line" ] && continue
+        [ "${#line}" -le 1024 ] || { OK=0; break; }
+        COUNT=$((COUNT + 1))
+        [ "$COUNT" -le 16 ] || { OK=0; break; }
+        # shellcheck disable=SC2086
+        set -- $line
+        KTYPE="${1:-}"
+        KBODY="${2:-}"
+        case "$KTYPE" in
+            ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+            *) OK=0; break ;;
+        esac
+        [ "${#KBODY}" -ge 32 ] || { OK=0; break; }
+        case "$KBODY" in
+            *[!A-Za-z0-9+/=]*) OK=0; break ;;
+        esac
+        if [ "$#" -ge 3 ]; then
+            shift 2
+            KCMT="$*"
+            case "$KCMT" in
+                *[!A-Za-z0-9._@+:/\ -]*) OK=0; break ;;
+            esac
+            printf '%s %s %s\n' "$KTYPE" "$KBODY" "$KCMT" >> "$TMP_KEYS"
+        else
+            printf '%s %s\n' "$KTYPE" "$KBODY" >> "$TMP_KEYS"
+        fi
+    done < "${TMP_KEYS}.in"
+    rm -f "${TMP_KEYS}.in"
+    if [ "$OK" -ne 1 ]; then
+        rm -f "$TMP_KEYS"
+        return 1
+    fi
+    cat "$TMP_KEYS"
+    rm -f "$TMP_KEYS"
+    return 0
 }
 
 safe_conf_val() {
-    # Strip quotes/newlines/backticks/$ to prevent shell injection in system.conf
-    printf '%s' "$1" | tr -d '\r\n"`$\\'
+    # Strip quotes/newlines/backticks/$/control chars to prevent shell injection in system.conf
+    printf '%s' "$1" | tr -d '\000-\037\177"`$\\'
 }
 
 set_conf_key() {
@@ -93,10 +294,28 @@ set_conf_key() {
     fi
 }
 
-# --- Session & CSRF ---
+# --- Session, Origin & CSRF ---
 
 get_cookie_sid() {
     printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= '$1=="nas200_sid" {print $2; exit}' | tr -cd 'a-f0-9'
+}
+
+check_same_origin() {
+    # Reject cross-site browser requests via Fetch Metadata / Origin / Referer when present
+    SFS="${HTTP_SEC_FETCH_SITE:-}"
+    if [ -n "$SFS" ] && [ "$SFS" != "same-origin" ] && [ "$SFS" != "none" ]; then
+        return 1
+    fi
+    HOST_CLEAN="$(printf '%s' "${HTTP_HOST:-}" | tr -d '\r\n' | tr 'A-Z' 'a-z')"
+    if [ -n "${HTTP_ORIGIN:-}" ] && [ -n "$HOST_CLEAN" ]; then
+        ORIG_HOST="$(printf '%s' "$HTTP_ORIGIN" | sed 's|^https\?://||; s|/.*$||' | tr 'A-Z' 'a-z')"
+        [ "$ORIG_HOST" = "$HOST_CLEAN" ] || return 1
+    fi
+    if [ -n "${HTTP_REFERER:-}" ] && [ -n "$HOST_CLEAN" ]; then
+        REF_HOST="$(printf '%s' "$HTTP_REFERER" | sed 's|^https\?://||; s|/.*$||' | tr 'A-Z' 'a-z')"
+        [ "$REF_HOST" = "$HOST_CLEAN" ] || return 1
+    fi
+    return 0
 }
 
 CURRENT_USER=""
@@ -104,7 +323,7 @@ CURRENT_CSRF=""
 
 check_session() {
     SID="$(get_cookie_sid)"
-    [ -n "$SID" ] && [ -f "${SESS_DIR}/${SID}" ] || return 1
+    [ "${#SID}" -eq 32 ] && [ -f "${SESS_DIR}/${SID}" ] || return 1
     # Expire sessions older than 8 hours
     NOW="$(date +%s)"
     TS="$(awk -F= '$1=="TS"{print $2}' "${SESS_DIR}/${SID}" 2>/dev/null || echo 0)"
@@ -122,6 +341,9 @@ require_auth() {
         send_err "401 Unauthorized" "Authentication required"
     fi
     if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
+        if ! check_same_origin; then
+            send_err "403 Forbidden" "Cross-origin request rejected"
+        fi
         HDR_CSRF="${HTTP_X_CSRF_TOKEN:-}"
         [ -z "$HDR_CSRF" ] && HDR_CSRF="$(get_qs csrf)"
         if [ -z "$HDR_CSRF" ] || [ "$HDR_CSRF" != "$CURRENT_CSRF" ]; then
@@ -155,20 +377,22 @@ set_web_password() {
 
 resolve_share_path() {
     REL="$(urldecode "$1" | sed 's|^/*||')"
+    [ "${#REL}" -le 512 ] || return 1
     case "$REL" in
-        *..* ) return 1 ;;
+        *..*|*\\*) return 1 ;;
     esac
     if [ -z "$REL" ]; then
         echo "$SHARE_ROOT"
         return 0
     fi
     TOP="${REL%%/*}"
+    is_safe_ident "$TOP" 1 64 || return 1
     REST="${REL#"$TOP"}"
     [ -e "${SHARE_ROOT}/${TOP}" ] || return 1
     BASE_REAL="$(readlink -f "${SHARE_ROOT}/${TOP}")"
     TARGET="${BASE_REAL}${REST}"
-    # If target exists, verify canonical path stays under BASE_REAL
-    if [ -e "$TARGET" ]; then
+    if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+        [ ! -L "$TARGET" ] || return 1
         REAL_T="$(readlink -f "$TARGET")"
         case "$REAL_T" in
             "$BASE_REAL"|"$BASE_REAL"/*) echo "$REAL_T"; return 0 ;;
@@ -176,7 +400,7 @@ resolve_share_path() {
         esac
     else
         PARENT="$(dirname "$TARGET")"
-        [ -d "$PARENT" ] || return 1
+        [ -d "$PARENT" ] && [ ! -L "$PARENT" ] || return 1
         REAL_P="$(readlink -f "$PARENT")"
         case "$REAL_P" in
             "$BASE_REAL"|"$BASE_REAL"/*) echo "${REAL_P}/$(basename "$TARGET")"; return 0 ;;
@@ -186,6 +410,9 @@ resolve_share_path() {
 }
 
 ACTION="$(get_qs action)"
+case "$ACTION" in
+    *[!a-z0-9_]*|"") send_err "400 Bad Request" "Invalid action" ;;
+esac
 
 # --- Public Auth Endpoints ---
 
@@ -199,17 +426,20 @@ fi
 
 if [ "$ACTION" = "login" ]; then
     [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+    check_same_origin || send_err "403 Forbidden" "Cross-origin request rejected"
     read_post_body
-    U="$(safe_ident "$(get_post username)")"
+    U="$(get_post username)"
     P="$(get_post password)"
+    is_safe_ident "$U" 1 32 || { sleep 1; send_err "401 Unauthorized" "Invalid username or password"; }
     if verify_web_password "$U" "$P"; then
         SID="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
         CSRF="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+        umask 077
         printf 'USER=%s\nCSRF=%s\nTS=%s\n' "$U" "$CSRF" "$(date +%s)" > "${SESS_DIR}/${SID}"
         chmod 0600 "${SESS_DIR}/${SID}"
         SEC_ATTR=""
         [ "${HTTPS:-off}" = "on" ] && SEC_ATTR="; Secure"
-        printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: nas200_sid=%s; Path=/; HttpOnly; SameSite=Strict%s\r\nCache-Control: no-store\r\n\r\n{"ok":true,"user":"%s","csrf":"%s"}\n' \
+        printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: nas200_sid=%s; Path=/; HttpOnly; SameSite=Strict%s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n{"ok":true,"user":"%s","csrf":"%s"}\n' \
             "$SID" "$SEC_ATTR" "$(json_esc "$U")" "$CSRF"
         exit 0
     else
@@ -219,9 +449,19 @@ if [ "$ACTION" = "login" ]; then
 fi
 
 if [ "$ACTION" = "logout" ]; then
-    SID="$(get_cookie_sid)"
-    [ -n "$SID" ] && rm -f "${SESS_DIR}/${SID}"
-    printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: nas200_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n\r\n{"ok":true}\n'
+    [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+    check_same_origin || send_err "403 Forbidden" "Cross-origin request rejected"
+    if check_session; then
+        HDR_CSRF="${HTTP_X_CSRF_TOKEN:-}"
+        if [ -z "$HDR_CSRF" ] || [ "$HDR_CSRF" != "$CURRENT_CSRF" ]; then
+            send_err "403 Forbidden" "Invalid or missing CSRF token"
+        fi
+        SID="$(get_cookie_sid)"
+        [ -n "$SID" ] && rm -f "${SESS_DIR}/${SID}"
+    fi
+    SEC_ATTR=""
+    [ "${HTTPS:-off}" = "on" ] && SEC_ATTR="; Secure"
+    printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: nas200_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict%s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n{"ok":true}\n' "$SEC_ATTR"
     exit 0
 fi
 
@@ -288,6 +528,10 @@ case "$ACTION" in
         FIRST=1
         for entry in "$DIR"/*; do
             [ -e "$entry" ] || continue
+            # Skip symlinks inside shares (top-level /mnt/shares/* are share symlinks)
+            if [ "$DIR" != "$SHARE_ROOT" ] && [ -L "$entry" ]; then
+                continue
+            fi
             NAME="$(basename "$entry")"
             case "$NAME" in .*) continue ;; esac
             TYPE="file"
@@ -307,10 +551,11 @@ case "$ACTION" in
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
         REL="$(get_post path)"
-        NAME="$(get_post name | tr -d '/\r\n')"
-        [ -n "$NAME" ] && [ "$NAME" != "." ] && [ "$NAME" != ".." ] || send_err "400 Bad Request" "Invalid folder name"
+        NAME="$(get_post name)"
+        is_safe_filename "$NAME" || send_err "400 Bad Request" "Invalid folder name"
         BASE="$(resolve_share_path "$REL")" || send_err "400 Bad Request" "Invalid path"
         [ "$BASE" != "$SHARE_ROOT" ] || send_err "400 Bad Request" "Create folders inside a share"
+        [ ! -L "${BASE}/${NAME}" ] || send_err "400 Bad Request" "Destination is a symlink"
         mkdir -p "${BASE}/${NAME}" || send_err "500 Internal Server Error" "Failed to create folder"
         send_json "200 OK" "{\"ok\":true}"
         ;;
@@ -334,17 +579,25 @@ case "$ACTION" in
     files_upload)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         REL="$(get_qs path)"
-        FNAME="$(urldecode "$(get_qs filename)" | tr -d '/\r\n')"
-        [ -n "$FNAME" ] && [ "$FNAME" != "." ] && [ "$FNAME" != ".." ] || send_err "400 Bad Request" "Invalid filename"
+        FNAME="$(urldecode "$(get_qs filename)")"
+        is_safe_filename "$FNAME" || send_err "400 Bad Request" "Invalid filename"
         DIR="$(resolve_share_path "$REL")" || send_err "400 Bad Request" "Invalid destination path"
         [ "$DIR" != "$SHARE_ROOT" ] && [ -d "$DIR" ] || send_err "400 Bad Request" "Select a share directory"
-        cat > "${DIR}/${FNAME}" || send_err "500 Internal Server Error" "Upload write failed"
+        DEST="${DIR}/${FNAME}"
+        [ ! -L "$DEST" ] && [ ! -d "$DEST" ] || send_err "400 Bad Request" "Cannot overwrite symlink or directory"
+        cat > "$DEST" || send_err "500 Internal Server Error" "Upload write failed"
         send_json "200 OK" "{\"ok\":true,\"filename\":\"$(json_esc "$FNAME")\"}"
         ;;
 
     media_list)
         CAT="$(get_qs category)"
+        case "$CAT" in
+            ""|all|photo|audio|video) ;;
+            *) send_err "400 Bad Request" "Invalid media category" ;;
+        esac
         TMP_ML="/tmp/.ml.$$"
+        TMP_FL="/tmp/.mfl.$$"
+        trap 'rm -f "$TMP_ML" "$TMP_FL"' EXIT
         : > "$TMP_ML"
         COUNT=0
         for s in "${SHARE_ROOT}"/*; do
@@ -352,10 +605,9 @@ case "$ACTION" in
             SNAME="$(basename "$s")"
             SREAL="$(readlink -f "$s")"
             [ -d "$SREAL" ] || continue
-            TMP_FL="/tmp/.mfl.$$"
             find "$SREAL" -maxdepth 3 -type f 2>/dev/null | head -n 200 > "$TMP_FL"
             while IFS= read -r f; do
-                [ -n "$f" ] || continue
+                [ -n "$f" ] && [ ! -L "$f" ] || continue
                 EXT="$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')"
                 MTYPE=""
                 case "$EXT" in
@@ -376,11 +628,11 @@ case "$ACTION" in
                 COUNT=$((COUNT + 1))
                 [ "$COUNT" -ge 150 ] && break
             done < "$TMP_FL"
-            rm -f "$TMP_FL"
             [ "$COUNT" -ge 150 ] && break
         done
         ITEMS="[$(cat "$TMP_ML")]"
-        rm -f "$TMP_ML"
+        rm -f "$TMP_ML" "$TMP_FL"
+        trap - EXIT
         send_json "200 OK" "{\"ok\":true,\"items\":${ITEMS}}"
         ;;
 
@@ -408,8 +660,18 @@ case "$ACTION" in
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
         URL="$(get_post url)"
-        SHARE="$(safe_ident "$(get_post share)")"
-        [ -n "$SHARE" ] && [ -e "${SHARE_ROOT}/${SHARE}" ] && DEST="$(readlink -f "${SHARE_ROOT}/${SHARE}")/Downloads" || DEST="/mnt/shares/Public/Downloads"
+        SHARE="$(get_post share)"
+        case "$URL" in
+            https://*|http://*|ftp://*|ftps://*|sftp://*) ;;
+            *) send_err "400 Bad Request" "URL must start with http://, https://, ftp://, ftps://, or sftp://" ;;
+        esac
+        [ "${#URL}" -le 1024 ] || send_err "400 Bad Request" "URL too long"
+        if [ -n "$SHARE" ]; then
+            is_safe_ident "$SHARE" 1 32 && [ -e "${SHARE_ROOT}/${SHARE}" ] || send_err "400 Bad Request" "Invalid destination share"
+            DEST="$(readlink -f "${SHARE_ROOT}/${SHARE}")/Downloads"
+        else
+            DEST="/mnt/shares/Public/Downloads"
+        fi
         ID="$(/usr/sbin/nas200-dl add "$URL" "$DEST" 2>&1)" || send_err "400 Bad Request" "$ID"
         send_json "200 OK" "{\"ok\":true,\"id\":\"$(json_esc "$ID")\"}"
         ;;
@@ -417,7 +679,10 @@ case "$ACTION" in
     downloads_cancel)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        ID="$(safe_ident "$(get_post id)")"
+        ID="$(get_post id)"
+        case "$ID" in
+            *[!0-9-]*|"") send_err "400 Bad Request" "Invalid download job ID" ;;
+        esac
         /usr/sbin/nas200-dl cancel "$ID"
         send_json "200 OK" "{\"ok\":true}"
         ;;
@@ -447,11 +712,15 @@ case "$ACTION" in
     users_add)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        U="$(safe_ident "$(get_post username)")"
+        U="$(get_post username)"
         P="$(get_post password)"
         DESC="$(safe_conf_val "$(get_post description)" | tr -d '|')"
-        [ -n "$U" ] && [ "$U" != "root" ] && [ "$U" != "admin" ] || send_err "400 Bad Request" "Invalid username"
-        [ -n "$P" ] || send_err "400 Bad Request" "Password required"
+        is_safe_ident "$U" 2 24 || send_err "400 Bad Request" "Username must be 2-24 alphanumeric/._- characters"
+        case "$U" in
+            root|admin|nobody|daemon|www-data) send_err "400 Bad Request" "Reserved username" ;;
+        esac
+        [ "${#P}" -ge 4 ] && [ "${#P}" -le 128 ] || send_err "400 Bad Request" "Password must be 4-128 characters"
+        [ "${#DESC}" -le 80 ] || send_err "400 Bad Request" "Description too long"
         id "$U" >/dev/null 2>&1 || adduser -D -H -s /bin/false "$U" >/dev/null 2>&1 || true
         printf '%s:%s\n' "$U" "$P" | chpasswd >/dev/null 2>&1 || true
         /usr/sbin/nas200-smb adduser "$U" "$P"
@@ -465,8 +734,11 @@ case "$ACTION" in
     users_delete)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        U="$(safe_ident "$(get_post username)")"
-        [ -n "$U" ] && [ "$U" != "root" ] && [ "$U" != "admin" ] || send_err "400 Bad Request" "Invalid username"
+        U="$(get_post username)"
+        is_safe_ident "$U" 2 24 || send_err "400 Bad Request" "Invalid username"
+        case "$U" in
+            root|admin|nobody) send_err "400 Bad Request" "Cannot delete system account" ;;
+        esac
         deluser "$U" >/dev/null 2>&1 || true
         /usr/sbin/nas200-smb deluser "$U"
         grep -v "^${U}|" "${CFG_DIR}/users.conf" 2>/dev/null > "${CFG_DIR}/users.conf.tmp" || true
@@ -480,7 +752,11 @@ case "$ACTION" in
         read_post_body
         TARGET_ACCT="$(get_post target)"
         NEW_PW="$(get_post password)"
-        [ "${#NEW_PW}" -ge 4 ] || send_err "400 Bad Request" "Password must be at least 4 characters"
+        case "$TARGET_ACCT" in
+            admin|root) ;;
+            *) send_err "400 Bad Request" "Invalid target account" ;;
+        esac
+        [ "${#NEW_PW}" -ge 4 ] && [ "${#NEW_PW}" -le 128 ] || send_err "400 Bad Request" "Password must be 4-128 characters"
         if [ "$TARGET_ACCT" = "root" ]; then
             printf 'root:%s\n' "$NEW_PW" | chpasswd >/dev/null 2>&1 || send_err "500 Internal Server Error" "Failed to update root password"
         else
@@ -493,8 +769,9 @@ case "$ACTION" in
     ssh_keys_save)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        KEYS="$(get_post keys)"
-        printf '%s\n' "$KEYS" > "${CFG_DIR}/ssh_authorized_keys"
+        RAW_KEYS="$(get_post_multiline keys)"
+        CLEAN_KEYS="$(validate_ssh_keys "$RAW_KEYS")" || send_err "400 Bad Request" "Invalid SSH public key format (standard ssh-ed25519/ssh-rsa/ecdsa keys only, max 16)"
+        printf '%s\n' "$CLEAN_KEYS" > "${CFG_DIR}/ssh_authorized_keys"
         mkdir -p "${CFG_DIR}/ssh" && chmod 0700 "${CFG_DIR}/ssh"
         cp -f "${CFG_DIR}/ssh_authorized_keys" "${CFG_DIR}/ssh/authorized_keys"
         chmod 0600 "${CFG_DIR}/ssh/authorized_keys"
@@ -529,16 +806,24 @@ case "$ACTION" in
     shares_save)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        SNAME="$(safe_ident "$(get_post name)")"
+        SNAME="$(get_post name)"
         VOL="$(get_post volume)"
         SDESC="$(safe_conf_val "$(get_post description)" | tr -d '|')"
         SGUEST="$(get_post guest)"
-        SRO="$(safe_conf_val "$(get_post ro_users)" | tr -d '| ')"
-        SRW="$(safe_conf_val "$(get_post rw_users)" | tr -d '| ')"
-        [ -n "$SNAME" ] || send_err "400 Bad Request" "Share name required"
+        SRO="$(get_post ro_users)"
+        SRW="$(get_post rw_users)"
+        is_safe_ident "$SNAME" 1 32 || send_err "400 Bad Request" "Share name must be 1-32 alphanumeric/._- characters"
+        [ "${#SDESC}" -le 80 ] || send_err "400 Bad Request" "Description too long"
         case "$VOL" in
-            /mnt/volumes/*) ;;
+            /mnt/volumes/[A-Za-z0-9._-]*) ;;
             *) send_err "400 Bad Request" "Select a mounted storage volume" ;;
+        esac
+        [ -d "$VOL" ] && mountpoint -q "$VOL" 2>/dev/null || send_err "400 Bad Request" "Selected volume is not mounted"
+        case "$SRO" in
+            *[!A-Za-z0-9._,-]*) send_err "400 Bad Request" "Invalid read-only user list" ;;
+        esac
+        case "$SRW" in
+            *[!A-Za-z0-9._,-]*) send_err "400 Bad Request" "Invalid read/write user list" ;;
         esac
         SPATH="${VOL}/${SNAME}"
         mkdir -p "$SPATH" && chmod 0775 "$SPATH"
@@ -554,8 +839,8 @@ case "$ACTION" in
     shares_delete)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        SNAME="$(safe_ident "$(get_post name)")"
-        [ -n "$SNAME" ] || send_err "400 Bad Request" "Share name required"
+        SNAME="$(get_post name)"
+        is_safe_ident "$SNAME" 1 32 || send_err "400 Bad Request" "Invalid share name"
         grep -v "^${SNAME}|" "${CFG_DIR}/shares.conf" 2>/dev/null > "${CFG_DIR}/shares.conf.tmp" || true
         mv "${CFG_DIR}/shares.conf.tmp" "${CFG_DIR}/shares.conf"
         /usr/sbin/nas200-storage sync-shares
@@ -589,7 +874,11 @@ case "$ACTION" in
     disks_set_mode)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        MODE="$(safe_ident "$(get_post mode)")"
+        MODE="$(get_post mode)"
+        case "$MODE" in
+            separate|linear|raid1|raid0) ;;
+            *) send_err "400 Bad Request" "Invalid disk mode" ;;
+        esac
         OUT="$(/usr/sbin/nas200-storage set-mode "$MODE" 2>&1)" || send_err "400 Bad Request" "$OUT"
         /usr/sbin/nas200-cfg save
         send_json "200 OK" "{\"ok\":true}"
@@ -598,31 +887,43 @@ case "$ACTION" in
     disks_util)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        OP="$(safe_ident "$(get_post op)")"
+        OP="$(get_post op)"
         case "$OP" in
             fsck)
                 DEV="$(get_post device)"
-                case "$DEV" in /dev/sd*|/dev/md*) ;; *) send_err "400 Bad Request" "Invalid device" ;; esac
+                case "$DEV" in
+                    /dev/sd[a-z]|/dev/sd[a-z][0-9]|/dev/md[0-9]|/dev/md[0-9][0-9]) ;;
+                    *) send_err "400 Bad Request" "Invalid block device" ;;
+                esac
                 OUT="$(/usr/sbin/nas200-storage fsck "$DEV" 2>&1)"
                 send_json "200 OK" "{\"ok\":true,\"output\":\"$(json_esc "$OUT")\"}"
                 ;;
             usb_eject)
-                SLOT="$(safe_ident "$(get_post slot)")"
+                SLOT="$(get_post slot)"
+                [ "$SLOT" = "1" ] || [ "$SLOT" = "2" ] || send_err "400 Bad Request" "Invalid USB slot"
                 /usr/sbin/nas200-usb eject "$SLOT"
                 send_json "200 OK" "{\"ok\":true}"
                 ;;
             usb_format)
-                SLOT="$(safe_ident "$(get_post slot)")"
-                FS="$(safe_ident "$(get_post fstype)")"
+                SLOT="$(get_post slot)"
+                FS="$(get_post fstype)"
+                [ "$SLOT" = "1" ] || [ "$SLOT" = "2" ] || send_err "400 Bad Request" "Invalid USB slot"
+                [ "$FS" = "ext4" ] || [ "$FS" = "vfat" ] || send_err "400 Bad Request" "Unsupported filesystem"
                 OUT="$(/usr/sbin/nas200-storage format-usb "$SLOT" "$FS" 2>&1)" || send_err "400 Bad Request" "$OUT"
                 send_json "200 OK" "{\"ok\":true}"
                 ;;
             fan_on)  /usr/bin/nas200-led fan_on;  send_json "200 OK" "{\"ok\":true}" ;;
             fan_off) /usr/bin/nas200-led fan_off; send_json "200 OK" "{\"ok\":true}" ;;
             save_power)
-                set_conf_key "STANDBY_MINUTES" "$(get_post standby_minutes)"
-                set_conf_key "FAN_SMART" "$(get_post fan_smart)"
-                set_conf_key "DISK_FULL_THRESHOLD" "$(get_post disk_full_threshold)"
+                SM="$(get_post standby_minutes)"
+                FS_VAL="$(get_post fan_smart)"
+                DFT="$(get_post disk_full_threshold)"
+                is_uint_range "$SM" 0 240 || send_err "400 Bad Request" "Standby minutes must be 0-240"
+                is_bool "$FS_VAL" || send_err "400 Bad Request" "Invalid fan_smart value"
+                is_uint_range "$DFT" 50 99 || send_err "400 Bad Request" "Disk full threshold must be 50-99%"
+                set_conf_key "STANDBY_MINUTES" "$SM"
+                set_conf_key "FAN_SMART" "$FS_VAL"
+                set_conf_key "DISK_FULL_THRESHOLD" "$DFT"
                 /usr/sbin/nas200-storage spindown
                 /usr/sbin/nas200-cfg save
                 send_json "200 OK" "{\"ok\":true}"
@@ -652,10 +953,13 @@ case "$ACTION" in
         read_post_body
         BID="$(date +%s)"
         BNAME="$(safe_conf_val "$(get_post name)" | tr -d '|')"
-        BSCHED="$(safe_conf_val "$(get_post schedule)" | tr -d '|')"
-        BSRC="$(safe_conf_val "$(get_post src)" | tr -d '|')"
-        BDST="$(safe_conf_val "$(get_post dst)" | tr -d '|')"
-        [ -n "$BNAME" ] && [ -n "$BSRC" ] && [ -n "$BDST" ] || send_err "400 Bad Request" "Name, source, and destination required"
+        BSCHED="$(get_post schedule)"
+        BSRC="$(get_post src)"
+        BDST="$(get_post dst)"
+        [ "${#BNAME}" -ge 1 ] && [ "${#BNAME}" -le 64 ] || send_err "400 Bad Request" "Job name must be 1-64 characters"
+        is_cron_schedule "$BSCHED" || send_err "400 Bad Request" "Invalid 5-field cron schedule"
+        is_allowed_mnt_path "$BSRC" || send_err "400 Bad Request" "Source path must be inside /mnt/shares, /mnt/volumes, or /mnt/usb"
+        is_allowed_mnt_path "$BDST" || send_err "400 Bad Request" "Destination path must be inside /mnt/shares, /mnt/volumes, or /mnt/usb"
         printf '%s|%s|%s|%s|%s|1\n' "$BID" "$BNAME" "$BSCHED" "$BSRC" "$BDST" >> "${CFG_DIR}/backups.conf"
         /etc/init.d/S60cron restart
         /usr/sbin/nas200-cfg save
@@ -665,7 +969,10 @@ case "$ACTION" in
     backups_delete)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        BID="$(safe_ident "$(get_post id)")"
+        BID="$(get_post id)"
+        case "$BID" in
+            *[!0-9]*|"") send_err "400 Bad Request" "Invalid backup job ID" ;;
+        esac
         grep -v "^${BID}|" "${CFG_DIR}/backups.conf" 2>/dev/null > "${CFG_DIR}/backups.conf.tmp" || true
         mv "${CFG_DIR}/backups.conf.tmp" "${CFG_DIR}/backups.conf"
         /etc/init.d/S60cron restart
@@ -676,10 +983,13 @@ case "$ACTION" in
     backups_run)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
-        BID="$(safe_ident "$(get_post id)")"
+        BID="$(get_post id)"
         if [ "$BID" = "onetouch" ]; then
             /usr/sbin/nas200-backup onetouch >/dev/null 2>&1 &
         else
+            case "$BID" in
+                *[!0-9]*|"") send_err "400 Bad Request" "Invalid backup job ID" ;;
+            esac
             /usr/sbin/nas200-backup run "$BID" >/dev/null 2>&1 &
         fi
         send_json "200 OK" "{\"ok\":true}"
@@ -692,15 +1002,116 @@ case "$ACTION" in
     settings_save)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
         read_post_body
+        # Validate every included setting strictly before writing any key
+        if has_post_key HOSTNAME; then
+            V="$(get_post HOSTNAME)"
+            is_hostname "$V" || send_err "400 Bad Request" "Invalid hostname (1-63 alphanumeric/hyphen chars)"
+        fi
+        if has_post_key DESCRIPTION; then
+            V="$(get_post DESCRIPTION)"
+            [ "${#V}" -le 80 ] || send_err "400 Bad Request" "Description exceeds 80 characters"
+        fi
+        if has_post_key WORKGROUP; then
+            V="$(get_post WORKGROUP)"
+            is_workgroup "$V" || send_err "400 Bad Request" "Invalid SMB workgroup (1-15 alphanumeric/_- chars)"
+        fi
+        if has_post_key NET_MODE; then
+            V="$(get_post NET_MODE)"
+            [ "$V" = "dhcp" ] || [ "$V" = "static" ] || send_err "400 Bad Request" "Invalid network mode"
+        fi
+        for ipk in IP_ADDR NETMASK GATEWAY DNS1 DNS2; do
+            if has_post_key "$ipk"; then
+                V="$(get_post "$ipk")"
+                [ -z "$V" ] && [ "$ipk" = "DNS2" ] && continue
+                [ -z "$V" ] && [ "$ipk" = "GATEWAY" ] && continue
+                is_ipv4 "$V" || send_err "400 Bad Request" "Invalid IPv4 address for ${ipk}"
+            fi
+        done
+        if has_post_key TIMEZONE; then
+            V="$(get_post TIMEZONE)"
+            is_safe_tz "$V" || send_err "400 Bad Request" "Invalid POSIX timezone string"
+        fi
+        if has_post_key NTP_SERVER; then
+            V="$(get_post NTP_SERVER)"
+            [ -z "$V" ] || is_domain "$V" || send_err "400 Bad Request" "Invalid NTP server hostname"
+        fi
+        for bk in NTP_ENABLED SSH_ENABLED SSH_PASSWORD_AUTH SMB_ENABLED HTTPS_REDIRECT DDNS_ENABLED SMTP_ENABLED; do
+            if has_post_key "$bk"; then
+                V="$(get_post "$bk")"
+                is_bool "$V" || send_err "400 Bad Request" "Invalid boolean value for ${bk}"
+            fi
+        done
+        if has_post_key SSH_PORT; then
+            V="$(get_post SSH_PORT)"
+            is_uint_range "$V" 1 65535 || send_err "400 Bad Request" "SSH port must be 1-65535"
+        fi
+        if has_post_key DDNS_PROVIDER; then
+            V="$(get_post DDNS_PROVIDER)"
+            case "$V" in
+                duckdns|noip|dyndns|custom) ;;
+                *) send_err "400 Bad Request" "Invalid DDNS provider" ;;
+            esac
+        fi
+        if has_post_key DDNS_DOMAIN; then
+            V="$(get_post DDNS_DOMAIN)"
+            [ -z "$V" ] || is_domain "$V" || send_err "400 Bad Request" "Invalid DDNS domain"
+        fi
+        if has_post_key DDNS_USER; then
+            V="$(get_post DDNS_USER)"
+            [ "${#V}" -le 128 ] || send_err "400 Bad Request" "DDNS username too long"
+        fi
+        if has_post_key DDNS_TOKEN; then
+            V="$(get_post DDNS_TOKEN)"
+            [ "${#V}" -le 256 ] || send_err "400 Bad Request" "DDNS token too long"
+        fi
+        if has_post_key DDNS_CUSTOM_URL; then
+            V="$(get_post DDNS_CUSTOM_URL)"
+            if [ -n "$V" ]; then
+                case "$V" in
+                    https://*|http://*) ;;
+                    *) send_err "400 Bad Request" "Custom DDNS URL must use http:// or https://" ;;
+                esac
+                [ "${#V}" -le 512 ] || send_err "400 Bad Request" "Custom DDNS URL too long"
+            fi
+        fi
+        if has_post_key SMTP_HOST; then
+            V="$(get_post SMTP_HOST)"
+            [ -z "$V" ] || is_domain "$V" || send_err "400 Bad Request" "Invalid SMTP host"
+        fi
+        if has_post_key SMTP_PORT; then
+            V="$(get_post SMTP_PORT)"
+            [ -z "$V" ] || is_uint_range "$V" 1 65535 || send_err "400 Bad Request" "SMTP port must be 1-65535"
+        fi
+        if has_post_key SMTP_TLS; then
+            V="$(get_post SMTP_TLS)"
+            case "$V" in
+                starttls|smtps|none) ;;
+                *) send_err "400 Bad Request" "Invalid SMTP TLS mode" ;;
+            esac
+        fi
+        if has_post_key SMTP_USER; then
+            V="$(get_post SMTP_USER)"
+            [ "${#V}" -le 128 ] || send_err "400 Bad Request" "SMTP username too long"
+        fi
+        if has_post_key SMTP_FROM; then
+            V="$(get_post SMTP_FROM)"
+            [ -z "$V" ] || is_email "$V" || send_err "400 Bad Request" "Invalid SMTP From address"
+        fi
+        if has_post_key SMTP_TO; then
+            V="$(get_post SMTP_TO)"
+            [ -z "$V" ] || is_email "$V" || send_err "400 Bad Request" "Invalid SMTP recipient address"
+        fi
+
         for k in HOSTNAME DESCRIPTION WORKGROUP NET_MODE IP_ADDR NETMASK GATEWAY DNS1 DNS2 TIMEZONE NTP_ENABLED NTP_SERVER SSH_ENABLED SSH_PORT SSH_PASSWORD_AUTH SMB_ENABLED HTTPS_REDIRECT DDNS_ENABLED DDNS_PROVIDER DDNS_DOMAIN DDNS_USER DDNS_TOKEN DDNS_CUSTOM_URL SMTP_ENABLED SMTP_HOST SMTP_PORT SMTP_TLS SMTP_USER SMTP_FROM SMTP_TO; do
-            V="$(get_post "$k")"
-            # Only update if field was included in POST body
-            if printf '%s' "$POST_BODY" | tr '&' '\n' | grep -q "^${k}="; then
-                set_conf_key "$k" "$V"
+            if has_post_key "$k"; then
+                set_conf_key "$k" "$(get_post "$k")"
             fi
         done
         SMTP_PW="$(get_post SMTP_PASS)"
-        [ -n "$SMTP_PW" ] && set_conf_key "SMTP_PASS" "$SMTP_PW"
+        if [ -n "$SMTP_PW" ]; then
+            [ "${#SMTP_PW}" -le 128 ] || send_err "400 Bad Request" "SMTP password too long"
+            set_conf_key "SMTP_PASS" "$SMTP_PW"
+        fi
         /usr/sbin/nas200-cfg save
         # Reload affected services asynchronously so current HTTPS response completes
         ( sleep 1; /etc/init.d/S10network restart; /etc/init.d/S30ssh restart; /etc/init.d/S40ksmbd restart; /etc/init.d/S55lighttpd restart ) >/dev/null 2>&1 &
@@ -735,35 +1146,72 @@ case "$ACTION" in
         ;;
 
     cfg_backup)
-        TMP_B="/tmp/nas200-config-backup.tar.gz"
+        TMP_B="/tmp/nas200-config-backup.$$.tar.gz"
+        trap 'rm -f "$TMP_B"' EXIT
         /usr/sbin/nas200-cfg backup "$TMP_B"
-        printf 'Status: 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename="nas200-config-backup.tar.gz"\r\nContent-Length: %s\r\n\r\n' "$(wc -c < "$TMP_B" | tr -d ' ')"
+        BSIZE="$(stat -c '%s' "$TMP_B" 2>/dev/null || wc -c < "$TMP_B" | tr -d ' ')"
+        printf 'Status: 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename="nas200-config-backup.tar.gz"\r\nContent-Length: %s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n' "$BSIZE"
         cat "$TMP_B"
         rm -f "$TMP_B"
+        trap - EXIT
         exit 0
         ;;
 
     cfg_restore)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
+        CLEN="${CONTENT_LENGTH:-0}"
+        case "$CLEN" in
+            *[!0-9]*|"") CLEN=0 ;;
+        esac
+        if [ "$CLEN" -le 0 ]; then
+            send_err "411 Length Required" "Content-Length header required"
+        fi
+        if [ "$CLEN" -gt 131072 ]; then
+            send_err "413 Payload Too Large" "Configuration archive exceeds 128 KiB limit"
+        fi
         TMP_R="/tmp/nas200-config-restore.$$.tar.gz"
-        cat > "$TMP_R"
+        trap 'rm -f "$TMP_R"' EXIT
+        umask 077
+        cat > "$TMP_R" || send_err "500 Internal Server Error" "Failed to read upload"
+        RSIZE="$(stat -c '%s' "$TMP_R" 2>/dev/null || echo 0)"
+        if [ "$RSIZE" -gt 131072 ]; then
+            send_err "413 Payload Too Large" "Configuration archive exceeds 128 KiB limit"
+        fi
         if /usr/sbin/nas200-cfg restore "$TMP_R"; then
             rm -f "$TMP_R"
+            trap - EXIT
             ( sleep 2; /sbin/reboot ) >/dev/null 2>&1 &
             send_json "200 OK" "{\"ok\":true,\"message\":\"Configuration restored. Rebooting...\"}"
         else
             rm -f "$TMP_R"
+            trap - EXIT
             send_err "400 Bad Request" "Invalid configuration backup file"
         fi
         ;;
 
     firmware_upgrade)
         [ "${REQUEST_METHOD:-GET}" = "POST" ] || send_err "405 Method Not Allowed" "POST required"
-        TMP_FW="/tmp/nas200-firmware-upload.bin"
+        CLEN="${CONTENT_LENGTH:-0}"
+        case "$CLEN" in
+            *[!0-9]*|"") CLEN=0 ;;
+        esac
+        if [ "$CLEN" -le 0 ]; then
+            send_err "411 Length Required" "Content-Length header required"
+        fi
+        if [ "$CLEN" -ne 8388608 ]; then
+            send_err "400 Bad Request" "Invalid firmware size: ${CLEN} bytes (expected 8388608)"
+        fi
+        TMP_FW="/tmp/nas200-firmware-upload.$$.bin"
+        trap 'rm -f "$TMP_FW"' EXIT
+        umask 077
+        cat > "$TMP_FW" || send_err "500 Internal Server Error" "Failed to read firmware upload"
+        FWSIZE="$(stat -c '%s' "$TMP_FW" 2>/dev/null || echo 0)"
+        if [ "$FWSIZE" -ne 8388608 ]; then
+            send_err "400 Bad Request" "Invalid firmware size: ${FWSIZE} bytes (expected 8388608)"
+        fi
+        OUT="$(/usr/sbin/nas200-upgrade "$TMP_FW" 2>&1)" || { rm -f "$TMP_FW"; trap - EXIT; send_err "400 Bad Request" "$OUT"; }
         rm -f "$TMP_FW"
-        cat > "$TMP_FW"
-        OUT="$(/usr/sbin/nas200-upgrade "$TMP_FW" 2>&1)" || { rm -f "$TMP_FW"; send_err "400 Bad Request" "$OUT"; }
-        rm -f "$TMP_FW"
+        trap - EXIT
         send_json "200 OK" "{\"ok\":true,\"message\":\"$(json_esc "$OUT")\"}"
         ;;
 

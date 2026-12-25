@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for NAS200 Basic firmware packer (tools/mkfw.py)."""
+"""Unit tests for NAS200 Basic firmware packer (tools/mkfw.py) and version bumper."""
 
 import os
+import pathlib
 import tempfile
 import unittest
 
-from tools import mkfw
+from tools import bump_release, mkfw
 
 
 class TestMkFw(unittest.TestCase):
@@ -67,7 +68,26 @@ class TestMkFw(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mkfw.pack_firmware(kp, rp, self.redboot_path, self.pid_path, out)
 
-    def test_detects_corrupted_byte(self) -> None:
+    def test_rejects_invalid_kernel_and_rootfs_magic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kp = os.path.join(td, "bzImage")
+            rp = os.path.join(td, "rootfs.squashfs")
+            out = os.path.join(td, "fw.bin")
+            with open(kp, "wb") as f:
+                f.write(b"\x00" * 4096)
+            with open(rp, "wb") as f:
+                f.write(self._make_fake_rootfs())
+            with self.assertRaises(ValueError):
+                mkfw.pack_firmware(kp, rp, self.redboot_path, self.pid_path, out)
+
+            with open(kp, "wb") as f:
+                f.write(self._make_fake_kernel())
+            with open(rp, "wb") as f:
+                f.write(b"BAD!" + b"\x00" * 4092)
+            with self.assertRaises(ValueError):
+                mkfw.pack_firmware(kp, rp, self.redboot_path, self.pid_path, out)
+
+    def test_detects_corrupted_byte_and_pid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             kp = os.path.join(td, "bzImage")
             rp = os.path.join(td, "rootfs.squashfs")
@@ -83,7 +103,15 @@ class TestMkFw(unittest.TestCase):
             raw[0x100] ^= 0xFF
             with open(out, "wb") as f:
                 f.write(raw)
+            with self.assertRaises(ValueError):
+                mkfw.verify_firmware(out, self.pid_path)
 
+            # Corrupt PID tag and recompute MD5 -> must still fail PID verification
+            raw[0x100] ^= 0xFF
+            raw[mkfw.PID_OFFSET] ^= 0xFF
+            raw[mkfw.MD5_OFFSET : mkfw.MD5_OFFSET + mkfw.MD5_SIZE] = mkfw.compute_image_md5(raw)
+            with open(out, "wb") as f:
+                f.write(raw)
             with self.assertRaises(ValueError):
                 mkfw.verify_firmware(out, self.pid_path)
 
@@ -92,6 +120,43 @@ class TestMkFw(unittest.TestCase):
         if os.path.exists(ref):
             info = mkfw.verify_firmware(ref, self.pid_path)
             self.assertEqual(info["md5"], "9f192385cf166e5c9bf557086cb53008")
+
+
+class TestBumpRelease(unittest.TestCase):
+    def test_semver_bumps(self) -> None:
+        self.assertEqual(bump_release.next_version("1.0.0", "patch"), "1.0.1")
+        self.assertEqual(bump_release.next_version("1.0.9", "minor"), "1.1.0")
+        self.assertEqual(bump_release.next_version("1.2.3", "major"), "2.0.0")
+        with self.assertRaises(ValueError):
+            bump_release.parse_semver("invalid")
+
+    def test_bump_updates_version_readme_badge_and_changelog(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "Latest release (currently 1.0.0)\n", encoding="utf-8"
+            )
+            (root / "webui").mkdir()
+            (root / "webui" / "index.html").write_text(
+                '<span id="top-version" class="badge">v1.0.0</span>\n', encoding="utf-8"
+            )
+            (root / "CHANGELOG.md").write_text(
+                "# Changelog\n\n---\n\n## [1.0.0] (Beta) — 2026-12-25\n\n### Added\n- Init\n",
+                encoding="utf-8",
+            )
+
+            new_ver = bump_release.bump_release(
+                root, part="patch", notes=["Hardening update"]
+            )
+            self.assertEqual(new_ver, "1.0.1")
+            self.assertEqual((root / "VERSION").read_text(encoding="utf-8").strip(), "1.0.1")
+            self.assertIn("(currently 1.0.1)", (root / "README.md").read_text(encoding="utf-8"))
+            self.assertIn(">v1.0.1<", (root / "webui" / "index.html").read_text(encoding="utf-8"))
+            cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+            self.assertIn("## [1.0.1] (Beta)", cl)
+            self.assertIn("- Hardening update", cl)
+            self.assertLess(cl.index("## [1.0.1]"), cl.index("## [1.0.0]"))
 
 
 if __name__ == "__main__":

@@ -7,9 +7,9 @@
 set -eu
 
 IMG="${1:?Usage: nas200-upgrade <firmware.bin>}"
-[ -f "$IMG" ] || { echo "File not found: ${IMG}" >&2; exit 1; }
+[ -f "$IMG" ] && [ ! -L "$IMG" ] || { echo "File not found or invalid: ${IMG}" >&2; exit 1; }
 
-SIZE="$(wc -c < "$IMG" | tr -d ' ')"
+SIZE="$(stat -c '%s' "$IMG" 2>/dev/null || wc -c < "$IMG" | tr -d ' ')"
 if [ "$SIZE" -ne 8388608 ]; then
     echo "Invalid firmware size: ${SIZE} bytes (expected 8388608)" >&2
     exit 1

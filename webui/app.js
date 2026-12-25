@@ -559,7 +559,11 @@
   });
 
   $('#logout-btn').addEventListener('click', async () => {
-    await fetch('/cgi-bin/api?action=logout', { credentials: 'same-origin' });
+    await fetch('/cgi-bin/api?action=logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': state.csrf },
+    });
     state.csrf = '';
     showLogin();
   });

@@ -7,6 +7,15 @@ mkdir -p "$DL_DIR"
 
 log() { logger -t nas200-dl "$*" 2>/dev/null || true; }
 
+sanitize_fname() {
+    RAW="$1"
+    CLEAN="$(printf '%s' "$RAW" | tr -cd 'A-Za-z0-9._ -' | sed 's/^[ .-]*//; s/[ ]*$//')"
+    case "$CLEAN" in
+        ""|.|..|*..*) echo "" ;;
+        *) printf '%.120s' "$CLEAN" ;;
+    esac
+}
+
 cmd_add() {
     URL="${1:?URL required}"
     DEST_DIR="${2:-/mnt/shares/Public/Downloads}"
@@ -14,34 +23,67 @@ cmd_add() {
         https://*|http://*|ftp://*|ftps://*|sftp://*) ;;
         *) echo "Unsupported URL scheme" >&2; exit 1 ;;
     esac
+    if [ "${#URL}" -gt 1024 ]; then
+        echo "URL exceeds maximum length" >&2
+        exit 1
+    fi
+    # Reject whitespace or control characters in URL
+    if printf '%s' "$URL" | grep -q '[[:cntrl:][:space:]]'; then
+        echo "Invalid characters in URL" >&2
+        exit 1
+    fi
+    case "$DEST_DIR" in
+        /mnt/shares/*|/mnt/volumes/*|/mnt/usb/*) ;;
+        *) echo "Invalid destination directory" >&2; exit 1 ;;
+    esac
+    case "$DEST_DIR" in
+        *..*) echo "Invalid destination directory" >&2; exit 1 ;;
+    esac
+
     mkdir -p "$DEST_DIR"
     ID="$(date +%s)-$$"
-    FNAME="$(basename "${URL%%\?*}")"
-    [ -n "$FNAME" ] && [ "$FNAME" != "/" ] || FNAME="download-${ID}.bin"
+    RAW_BASE="$(basename "${URL%%\?*}" | sed 's/#.*$//')"
+    FNAME="$(sanitize_fname "$RAW_BASE")"
+    [ -n "$FNAME" ] || FNAME="download-${ID}.bin"
     OUT="${DEST_DIR}/${FNAME}"
+    if [ -L "$OUT" ] || [ -d "$OUT" ]; then
+        echo "Destination path is a symlink or directory" >&2
+        exit 1
+    fi
     META="${DL_DIR}/${ID}.meta"
+    PIDF="${DL_DIR}/${ID}.pid"
 
     printf 'ID=%s\nURL=%s\nOUT=%s\nSTATUS=downloading\nSTARTED=%s\n' \
         "$ID" "$URL" "$OUT" "$(date '+%Y-%m-%d %H:%M:%S')" > "$META"
 
+    # Spawn worker and write PID atomically inside subshell to eliminate race
     (
-        if curl -fL --retry 3 -C - --max-redirs 10 -o "$OUT" "$URL" >/dev/null 2>"${DL_DIR}/${ID}.err"; then
+        echo "$$" > "$PIDF"
+        if curl -fL --proto '=http,https,ftp,ftps,sftp' --proto-redir '=http,https' \
+                --retry 3 -C - --max-redirs 10 --connect-timeout 20 \
+                -o "$OUT" -- "$URL" >/dev/null 2>"${DL_DIR}/${ID}.err"; then
             sed -i 's/^STATUS=.*/STATUS=completed/' "$META"
             log "Download completed: ${OUT}"
         else
             sed -i 's/^STATUS=.*/STATUS=failed/' "$META"
             log "Download failed: ${URL}"
         fi
-        rm -f "${DL_DIR}/${ID}.pid"
-    ) &
-    echo $! > "${DL_DIR}/${ID}.pid"
+        rm -f "$PIDF"
+    ) </dev/null >/dev/null 2>&1 &
     echo "$ID"
 }
 
 cmd_cancel() {
     ID="${1:?Job ID required}"
+    case "$ID" in
+        *[!0-9-]*|"") echo "Invalid job ID" >&2; exit 1 ;;
+    esac
     if [ -f "${DL_DIR}/${ID}.pid" ]; then
-        kill "$(cat "${DL_DIR}/${ID}.pid")" 2>/dev/null || true
+        PID="$(cat "${DL_DIR}/${ID}.pid" 2>/dev/null || true)"
+        case "$PID" in
+            *[!0-9]*|"") ;;
+            *) kill "$PID" 2>/dev/null || true ;;
+        esac
         rm -f "${DL_DIR}/${ID}.pid"
     fi
     [ -f "${DL_DIR}/${ID}.meta" ] && sed -i 's/^STATUS=.*/STATUS=cancelled/' "${DL_DIR}/${ID}.meta"

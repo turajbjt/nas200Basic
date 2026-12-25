@@ -102,7 +102,20 @@ CSRF="$(printf '%s' "$LOGIN_JSON" | python3 -c 'import sys,json; print(json.load
 
 BAD_CSRF_CODE="$(curl -ksS -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -d "name=x" "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=files_mkdir")"
 [ "$BAD_CSRF_CODE" = "403" ] || { echo "FAIL: Missing CSRF returned $BAD_CSRF_CODE (expected 403)"; exit 1; }
-echo "PASS: Auth gate (401), login, and CSRF enforcement (403) verified"
+
+GET_LOGOUT_CODE="$(curl -ksS -b "$COOKIE" -o /dev/null -w '%{http_code}' "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=logout")"
+[ "$GET_LOGOUT_CODE" = "405" ] || { echo "FAIL: GET logout returned $GET_LOGOUT_CODE (expected 405)"; exit 1; }
+
+BAD_CRON_CODE="$(curl -ksS -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -o /dev/null -w '%{http_code}' -X POST \
+    -d "name=bad&schedule=*+*+*+*+*+id&src=/mnt/shares/Public&dst=/mnt/usb/usb1/b" \
+    "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=backups_save")"
+[ "$BAD_CRON_CODE" = "400" ] || { echo "FAIL: Cron injection returned $BAD_CRON_CODE (expected 400)"; exit 1; }
+
+BAD_IP_CODE="$(curl -ksS -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -o /dev/null -w '%{http_code}' -X POST \
+    -d "IP_ADDR=010.0.0.1" \
+    "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=settings_save")"
+[ "$BAD_IP_CODE" = "400" ] || { echo "FAIL: Octal IPv4 returned $BAD_IP_CODE (expected 400)"; exit 1; }
+echo "PASS: Auth gate (401), login, CSRF (403), POST logout (405), and input sanitization (400) verified"
 
 echo "=== Test 3: Status API (Services, ZRAM Swap, Mounted SATA Disk) ==="
 STATUS_JSON="$(curl -ksS -b "$COOKIE" "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=status")"
@@ -130,6 +143,9 @@ printf '%s' "$UP_RES" | grep -q '"ok":true' || { echo "FAIL: file upload: $UP_RE
 
 PARTIAL="$(curl -ksS -b "$COOKIE" -r 3-8 "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/stream?path=Public/My%20Test%20Track.mp3")"
 [ "$PARTIAL" = "NAS200" ] || { echo "FAIL: HTTP 206 Range expected 'NAS200', got '$PARTIAL'"; exit 1; }
+
+BAD_RANGE_CODE="$(curl -ksS -b "$COOKIE" -H "Range: bytes=abc-def" -o /dev/null -w '%{http_code}' "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/stream?path=Public/My%20Test%20Track.mp3")"
+[ "$BAD_RANGE_CODE" = "416" ] || { echo "FAIL: Malformed Range returned $BAD_RANGE_CODE (expected 416)"; exit 1; }
 
 MEDIA_JSON="$(curl -ksS -b "$COOKIE" "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=media_list&category=audio")"
 printf '%s' "$MEDIA_JSON" | python3 -c '

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>Linksys NAS200 — Storage System</title>
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -21,13 +22,13 @@
       <form id="login-form" method="post" action="/cgi-bin/api?action=login" aria-labelledby="login-heading">
         <div class="field">
           <label for="login-user">Username</label>
-          <input id="login-user" name="username" type="text" value="admin" required
+          <input id="login-user" name="username" type="text" value="admin" required maxlength="32" pattern="[A-Za-z0-9._-]{1,32}"
                  autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
         </div>
         <div class="field">
           <label for="login-pass">Password</label>
           <div class="pw-wrap">
-            <input id="login-pass" name="password" type="password" required
+            <input id="login-pass" name="password" type="password" required maxlength="128"
                    autocomplete="current-password" enterkeyhint="done">
             <button type="button" class="btn-ghost pw-toggle" data-target="login-pass" aria-pressed="false" aria-label="Show password">Show</button>
           </div>
@@ -45,7 +46,7 @@
         <button id="nav-toggle" type="button" class="btn-ghost mobile-only" aria-expanded="false" aria-controls="sidebar">Menu</button>
         <span class="brand-dot" aria-hidden="true"></span>
         <span id="top-hostname" class="brand-title">NAS200</span>
-        <span id="top-version" class="badge">v1.0.0</span>
+        <span id="top-version" class="badge">v1.0.1</span>
       </div>
       <div class="topbar-right">
         <span class="badge badge-ok" title="Encrypted TLS connection">HTTPS</span>
@@ -178,7 +179,7 @@
             <form id="form-dl-add" class="form-inline" aria-labelledby="h-dl-new">
               <div class="field grow">
                 <label for="dl-url">URL</label>
-                <input id="dl-url" name="url" type="url" required placeholder="https://example.com/file.iso"
+                <input id="dl-url" name="url" type="url" required maxlength="1024" placeholder="https://example.com/file.iso"
                        autocorrect="off" autocapitalize="none" spellcheck="false">
               </div>
               <div class="field">
@@ -215,11 +216,11 @@
                 </div>
                 <div class="field">
                   <label for="u-pass">Password</label>
-                  <input id="u-pass" name="password" type="password" required minlength="4" autocomplete="new-password">
+                  <input id="u-pass" name="password" type="password" required minlength="4" maxlength="128" autocomplete="new-password">
                 </div>
                 <div class="field">
                   <label for="u-desc">Description</label>
-                  <input id="u-desc" name="description" type="text">
+                  <input id="u-desc" name="description" type="text" maxlength="80">
                 </div>
                 <button type="submit" class="btn-primary">Add User</button>
               </form>
@@ -236,7 +237,7 @@
                 </div>
                 <div class="field">
                   <label for="pw-new">New Password</label>
-                  <input id="pw-new" name="password" type="password" required minlength="4" autocomplete="new-password">
+                  <input id="pw-new" name="password" type="password" required minlength="4" maxlength="128" autocomplete="new-password">
                 </div>
                 <button type="submit" class="btn-primary">Update Password</button>
               </form>
@@ -256,7 +257,7 @@
             <form id="form-ssh-keys" aria-labelledby="h-ssh-keys">
               <div class="field">
                 <label for="txt-ssh-keys">One public key per line (for passwordless SSH/SCP/SFTP as root)</label>
-                <textarea id="txt-ssh-keys" name="keys" rows="4" spellcheck="false"></textarea>
+                <textarea id="txt-ssh-keys" name="keys" rows="4" maxlength="16384" spellcheck="false"></textarea>
               </div>
               <button type="submit" class="btn-primary">Save SSH Keys</button>
             </form>
@@ -281,15 +282,15 @@
                 </div>
                 <div class="field">
                   <label for="sh-desc">Description</label>
-                  <input id="sh-desc" name="description" type="text">
+                  <input id="sh-desc" name="description" type="text" maxlength="80">
                 </div>
                 <div class="field">
                   <label for="sh-rw">Read/Write Users (comma-separated)</label>
-                  <input id="sh-rw" name="rw_users" type="text" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  <input id="sh-rw" name="rw_users" type="text" maxlength="256" pattern="[A-Za-z0-9._,-]*" autocorrect="off" autocapitalize="none" spellcheck="false">
                 </div>
                 <div class="field">
                   <label for="sh-ro">Read-Only Users (comma-separated)</label>
-                  <input id="sh-ro" name="ro_users" type="text" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  <input id="sh-ro" name="ro_users" type="text" maxlength="256" pattern="[A-Za-z0-9._,-]*" autocorrect="off" autocapitalize="none" spellcheck="false">
                 </div>
                 <div class="field check-field">
                   <input id="sh-guest" name="guest" type="checkbox" value="1" checked>
@@ -388,21 +389,21 @@
               <div class="grid-2">
                 <div class="field">
                   <label for="b-name">Job Name</label>
-                  <input id="b-name" name="name" type="text" required>
+                  <input id="b-name" name="name" type="text" required maxlength="64">
                 </div>
                 <div class="field">
                   <label for="b-sched">Cron Schedule (e.g. <code>0 3 * * *</code> daily at 3 AM)</label>
-                  <input id="b-sched" name="schedule" type="text" value="0 3 * * *" required
+                  <input id="b-sched" name="schedule" type="text" value="0 3 * * *" required maxlength="64"
                          autocorrect="off" autocapitalize="none" spellcheck="false">
                 </div>
                 <div class="field">
                   <label for="b-src">Source Folder Path</label>
-                  <input id="b-src" name="src" type="text" value="/mnt/shares/Public" required
+                  <input id="b-src" name="src" type="text" value="/mnt/shares/Public" required maxlength="256"
                          autocorrect="off" autocapitalize="none" spellcheck="false">
                 </div>
                 <div class="field">
                   <label for="b-dst">Destination Folder Path</label>
-                  <input id="b-dst" name="dst" type="text" value="/mnt/usb/usb1/Backup" required
+                  <input id="b-dst" name="dst" type="text" value="/mnt/usb/usb1/Backup" required maxlength="256"
                          autocorrect="off" autocapitalize="none" spellcheck="false">
                 </div>
               </div>
@@ -431,9 +432,9 @@
             <div class="grid-2">
               <article class="card">
                 <h2>Identity &amp; Network</h2>
-                <div class="field"><label for="s-host">Server Name (Hostname)</label><input id="s-host" name="HOSTNAME" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-                <div class="field"><label for="s-desc">Description</label><input id="s-desc" name="DESCRIPTION" type="text"></div>
-                <div class="field"><label for="s-wg">Workgroup</label><input id="s-wg" name="WORKGROUP" type="text" autocorrect="off" spellcheck="false"></div>
+                <div class="field"><label for="s-host">Server Name (Hostname)</label><input id="s-host" name="HOSTNAME" type="text" required maxlength="63" pattern="[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+                <div class="field"><label for="s-desc">Description</label><input id="s-desc" name="DESCRIPTION" type="text" maxlength="80"></div>
+                <div class="field"><label for="s-wg">Workgroup</label><input id="s-wg" name="WORKGROUP" type="text" maxlength="15" pattern="[A-Za-z0-9_-]{1,15}" autocorrect="off" spellcheck="false"></div>
                 <div class="field">
                   <label for="s-netmode">IP Configuration</label>
                   <select id="s-netmode" name="NET_MODE">
@@ -442,10 +443,10 @@
                   </select>
                 </div>
                 <div class="grid-2">
-                  <div class="field"><label for="s-ip">IP Address</label><input id="s-ip" name="IP_ADDR" type="text" inputmode="decimal"></div>
-                  <div class="field"><label for="s-mask">Subnet Mask</label><input id="s-mask" name="NETMASK" type="text" inputmode="decimal"></div>
-                  <div class="field"><label for="s-gw">Gateway</label><input id="s-gw" name="GATEWAY" type="text" inputmode="decimal"></div>
-                  <div class="field"><label for="s-dns1">Primary DNS</label><input id="s-dns1" name="DNS1" type="text" inputmode="decimal"></div>
+                  <div class="field"><label for="s-ip">IP Address</label><input id="s-ip" name="IP_ADDR" type="text" maxlength="15" inputmode="decimal"></div>
+                  <div class="field"><label for="s-mask">Subnet Mask</label><input id="s-mask" name="NETMASK" type="text" maxlength="15" inputmode="decimal"></div>
+                  <div class="field"><label for="s-gw">Gateway</label><input id="s-gw" name="GATEWAY" type="text" maxlength="15" inputmode="decimal"></div>
+                  <div class="field"><label for="s-dns1">Primary DNS</label><input id="s-dns1" name="DNS1" type="text" maxlength="15" inputmode="decimal"></div>
                 </div>
               </article>
 
@@ -458,9 +459,9 @@
                 <div class="field"><label for="s-sshport">SSH Port</label><input id="s-sshport" name="SSH_PORT" type="number" min="1" max="65535"></div>
                 <hr>
                 <h3>Date, Time &amp; NTP</h3>
-                <div class="field"><label for="s-tz">POSIX Timezone (e.g. <code>UTC0</code>, <code>EST5EDT</code>)</label><input id="s-tz" name="TIMEZONE" type="text" spellcheck="false"></div>
+                <div class="field"><label for="s-tz">POSIX Timezone (e.g. <code>UTC0</code>, <code>EST5EDT</code>)</label><input id="s-tz" name="TIMEZONE" type="text" maxlength="64" spellcheck="false"></div>
                 <div class="field check-field"><input id="s-ntp" name="NTP_ENABLED" type="checkbox" value="1"><label for="s-ntp">Enable NTP Automatic Time Sync</label></div>
-                <div class="field"><label for="s-ntpsrv">NTP Server</label><input id="s-ntpsrv" name="NTP_SERVER" type="text" spellcheck="false"></div>
+                <div class="field"><label for="s-ntpsrv">NTP Server</label><input id="s-ntpsrv" name="NTP_SERVER" type="text" maxlength="253" spellcheck="false"></div>
                 <button type="button" class="btn-secondary" id="btn-ntp-sync">Sync Clock Now</button>
               </article>
 
@@ -476,10 +477,10 @@
                     <option value="custom">Custom HTTPS URL</option>
                   </select>
                 </div>
-                <div class="field"><label for="s-ddnsd">Domain / Hostname</label><input id="s-ddnsd" name="DDNS_DOMAIN" type="text" spellcheck="false"></div>
-                <div class="field"><label for="s-ddnsu">Username (No-IP / DynDNS)</label><input id="s-ddnsu" name="DDNS_USER" type="text" spellcheck="false"></div>
-                <div class="field"><label for="s-ddnst">Token / Password</label><input id="s-ddnst" name="DDNS_TOKEN" type="password"></div>
-                <div class="field"><label for="s-ddnsc">Custom Update URL</label><input id="s-ddnsc" name="DDNS_CUSTOM_URL" type="url" spellcheck="false"></div>
+                <div class="field"><label for="s-ddnsd">Domain / Hostname</label><input id="s-ddnsd" name="DDNS_DOMAIN" type="text" maxlength="253" spellcheck="false"></div>
+                <div class="field"><label for="s-ddnsu">Username (No-IP / DynDNS)</label><input id="s-ddnsu" name="DDNS_USER" type="text" maxlength="128" spellcheck="false"></div>
+                <div class="field"><label for="s-ddnst">Token / Password</label><input id="s-ddnst" name="DDNS_TOKEN" type="password" maxlength="256"></div>
+                <div class="field"><label for="s-ddnsc">Custom Update URL</label><input id="s-ddnsc" name="DDNS_CUSTOM_URL" type="url" maxlength="512" spellcheck="false"></div>
                 <button type="button" class="btn-secondary" id="btn-ddns-now">Update DDNS Now</button>
               </article>
 
@@ -487,8 +488,8 @@
                 <h2>Email Alerts (TLS SMTP)</h2>
                 <div class="field check-field"><input id="s-smtp" name="SMTP_ENABLED" type="checkbox" value="1"><label for="s-smtp">Enable Email Alerts (Disk Full, RAID, Backup)</label></div>
                 <div class="grid-2">
-                  <div class="field"><label for="s-smtph">SMTP Server</label><input id="s-smtph" name="SMTP_HOST" type="text" spellcheck="false"></div>
-                  <div class="field"><label for="s-smtpp">Port</label><input id="s-smtpp" name="SMTP_PORT" type="number"></div>
+                  <div class="field"><label for="s-smtph">SMTP Server</label><input id="s-smtph" name="SMTP_HOST" type="text" maxlength="253" spellcheck="false"></div>
+                  <div class="field"><label for="s-smtpp">Port</label><input id="s-smtpp" name="SMTP_PORT" type="number" min="1" max="65535"></div>
                 </div>
                 <div class="field">
                   <label for="s-smtptls">Encryption</label>
@@ -499,10 +500,10 @@
                   </select>
                 </div>
                 <div class="grid-2">
-                  <div class="field"><label for="s-smtpu">SMTP Username</label><input id="s-smtpu" name="SMTP_USER" type="text" spellcheck="false"></div>
-                  <div class="field"><label for="s-smtppw">SMTP Password (leave blank to keep)</label><input id="s-smtppw" name="SMTP_PASS" type="password"></div>
-                  <div class="field"><label for="s-smtpf">From Address</label><input id="s-smtpf" name="SMTP_FROM" type="email"></div>
-                  <div class="field"><label for="s-smtpto">Alert Recipient Email</label><input id="s-smtpto" name="SMTP_TO" type="email"></div>
+                  <div class="field"><label for="s-smtpu">SMTP Username</label><input id="s-smtpu" name="SMTP_USER" type="text" maxlength="128" spellcheck="false"></div>
+                  <div class="field"><label for="s-smtppw">SMTP Password (leave blank to keep)</label><input id="s-smtppw" name="SMTP_PASS" type="password" maxlength="128"></div>
+                  <div class="field"><label for="s-smtpf">From Address</label><input id="s-smtpf" name="SMTP_FROM" type="email" maxlength="128"></div>
+                  <div class="field"><label for="s-smtpto">Alert Recipient Email</label><input id="s-smtpto" name="SMTP_TO" type="email" maxlength="128"></div>
                 </div>
                 <button type="button" class="btn-secondary" id="btn-smtp-test">Send Test Email</button>
               </article>

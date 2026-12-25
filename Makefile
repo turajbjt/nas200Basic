@@ -14,16 +14,18 @@ OUT_DIR := out/build
 REL_DIR := out/release
 FW_BIN  := $(REL_DIR)/nas200-basic-v$(VERSION).bin
 
-.PHONY: all docker build pack rebuild-kernel test-unit test-qemu clean help
+.PHONY: all docker build pack release-bundle bump rebuild-kernel test-unit test-qemu clean help
 
 help:
 	@echo "NAS200 Basic Firmware Build Targets:"
 	@echo "  make docker          Build reproducible Buildroot 2026.02 LTS Docker image"
 	@echo "  make all             Build kernel + rootfs and pack stock-uploadable 8 MiB .bin"
 	@echo "  make pack            Re-pack $(FW_BIN) from existing build outputs"
+	@echo "  make release-bundle  Verify $(FW_BIN) and generate $(REL_DIR)/SHA256SUMS.txt"
+	@echo "  make bump            Auto-increment patch version in VERSION, README.md, index.html & CHANGELOG.md"
 	@echo "  make rebuild-kernel  Clean and rebuild Linux kernel after editing linux.config"
-	@echo "  make test-unit       Run firmware packer unit tests"
-	@echo "  make test-qemu       Boot built firmware in QEMU (-cpu 486 -m 32) and run tests"
+	@echo "  make test-unit       Run firmware packer & release bumper unit tests"
+	@echo "  make test-qemu       Boot built firmware in QEMU (-cpu 486 -m 32) and run 8-stage tests"
 	@echo "  make clean           Remove out/ (preserves dl/ and .ccache/)"
 
 all: build pack
@@ -55,6 +57,14 @@ pack:
 		--pid assets/nd51.pid \
 		--output $(FW_BIN)
 	python3 tools/mkfw.py verify $(FW_BIN) --pid assets/nd51.pid
+
+release-bundle: pack
+	cd $(REL_DIR) && sha256sum "nas200-basic-v$(VERSION).bin" > SHA256SUMS.txt
+	cd $(REL_DIR) && sha256sum -c SHA256SUMS.txt
+	@ls -lh $(FW_BIN) $(REL_DIR)/SHA256SUMS.txt
+
+bump:
+	python3 tools/bump_release.py
 
 rebuild-kernel:
 	rm -rf $(OUT_DIR)/build/linux-[0-9]*

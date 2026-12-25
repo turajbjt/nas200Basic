@@ -8,24 +8,69 @@ STATE_FILE="/var/run/nas200-ddns.status"
 
 [ "${DDNS_ENABLED:-0}" = "1" ] || { echo "Disabled" > "$STATE_FILE"; exit 0; }
 
+is_safe_host() {
+    case "$1" in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+        *) [ "${#1}" -le 253 ] ;;
+    esac
+}
+
+is_safe_token() {
+    case "$1" in
+        ""|*[!A-Za-z0-9._~:/@+-]*) return 1 ;;
+        *) [ "${#1}" -le 256 ] ;;
+    esac
+}
+
+TMP_CURL_CFG=""
+cleanup() { [ -n "$TMP_CURL_CFG" ] && rm -f "$TMP_CURL_CFG"; }
+trap cleanup EXIT
+
+write_auth_cfg() {
+    TMP_CURL_CFG="/tmp/.ddns.$$.cfg"
+    umask 077
+    # Escape backslashes and quotes for curl -K config format
+    U_ESC="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    P_ESC="$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf 'user = "%s:%s"\n' "$U_ESC" "$P_ESC" > "$TMP_CURL_CFG"
+    chmod 0600 "$TMP_CURL_CFG"
+}
+
 RESP=""
 RC=0
 case "${DDNS_PROVIDER:-duckdns}" in
     duckdns)
-        [ -n "${DDNS_DOMAIN:-}" ] && [ -n "${DDNS_TOKEN:-}" ] || { echo "Missing domain or token" > "$STATE_FILE"; exit 1; }
-        RESP="$(curl -fsS --max-time 15 "https://www.duckdns.org/update?domains=${DDNS_DOMAIN}&token=${DDNS_TOKEN}&ip=" 2>&1)" || RC=$?
+        if ! is_safe_host "${DDNS_DOMAIN:-}" || ! is_safe_token "${DDNS_TOKEN:-}"; then
+            echo "Invalid domain or token" > "$STATE_FILE"; exit 1
+        fi
+        RESP="$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 15 \
+            "https://www.duckdns.org/update?domains=${DDNS_DOMAIN}&token=${DDNS_TOKEN}&ip=" 2>&1)" || RC=$?
         ;;
     noip)
-        [ -n "${DDNS_DOMAIN:-}" ] && [ -n "${DDNS_USER:-}" ] && [ -n "${DDNS_TOKEN:-}" ] || { echo "Missing credentials" > "$STATE_FILE"; exit 1; }
-        RESP="$(curl -fsS --max-time 15 -u "${DDNS_USER}:${DDNS_TOKEN}" -A "NAS200Basic/1.0" "https://dynupdate.no-ip.com/nic/update?hostname=${DDNS_DOMAIN}" 2>&1)" || RC=$?
+        if ! is_safe_host "${DDNS_DOMAIN:-}" || [ -z "${DDNS_USER:-}" ] || [ -z "${DDNS_TOKEN:-}" ]; then
+            echo "Missing or invalid credentials" > "$STATE_FILE"; exit 1
+        fi
+        write_auth_cfg "${DDNS_USER}" "${DDNS_TOKEN}"
+        RESP="$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 15 \
+            -K "$TMP_CURL_CFG" -A "NAS200Basic/1.0" \
+            "https://dynupdate.no-ip.com/nic/update?hostname=${DDNS_DOMAIN}" 2>&1)" || RC=$?
         ;;
     dyndns)
-        [ -n "${DDNS_DOMAIN:-}" ] && [ -n "${DDNS_USER:-}" ] && [ -n "${DDNS_TOKEN:-}" ] || { echo "Missing credentials" > "$STATE_FILE"; exit 1; }
-        RESP="$(curl -fsS --max-time 15 -u "${DDNS_USER}:${DDNS_TOKEN}" -A "NAS200Basic/1.0" "https://members.dyndns.org/nic/update?hostname=${DDNS_DOMAIN}" 2>&1)" || RC=$?
+        if ! is_safe_host "${DDNS_DOMAIN:-}" || [ -z "${DDNS_USER:-}" ] || [ -z "${DDNS_TOKEN:-}" ]; then
+            echo "Missing or invalid credentials" > "$STATE_FILE"; exit 1
+        fi
+        write_auth_cfg "${DDNS_USER}" "${DDNS_TOKEN}"
+        RESP="$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 15 \
+            -K "$TMP_CURL_CFG" -A "NAS200Basic/1.0" \
+            "https://members.dyndns.org/nic/update?hostname=${DDNS_DOMAIN}" 2>&1)" || RC=$?
         ;;
     custom)
-        [ -n "${DDNS_CUSTOM_URL:-}" ] || { echo "Missing custom URL" > "$STATE_FILE"; exit 1; }
-        RESP="$(curl -fsS --max-time 15 "${DDNS_CUSTOM_URL}" 2>&1)" || RC=$?
+        case "${DDNS_CUSTOM_URL:-}" in
+            https://*|http://*) ;;
+            *) echo "Invalid custom URL (must be http/https)" > "$STATE_FILE"; exit 1 ;;
+        esac
+        RESP="$(curl -fsS --proto '=https,http' --proto-redir '=https,http' --max-time 15 \
+            -- "${DDNS_CUSTOM_URL}" 2>&1)" || RC=$?
         ;;
     *)
         echo "Unknown provider" > "$STATE_FILE"
@@ -33,11 +78,13 @@ case "${DDNS_PROVIDER:-duckdns}" in
         ;;
 esac
 
+# Sanitize response for status log
+RESP_CLEAN="$(printf '%.120s' "$RESP" | tr -d '\r\n')"
 TS="$(date '+%Y-%m-%d %H:%M:%S')"
 if [ "$RC" -eq 0 ]; then
-    echo "OK (${TS}): ${RESP}" > "$STATE_FILE"
-    logger -t nas200-ddns "Updated ${DDNS_PROVIDER}: ${RESP}"
+    echo "OK (${TS}): ${RESP_CLEAN}" > "$STATE_FILE"
+    logger -t nas200-ddns "Updated ${DDNS_PROVIDER}: ${RESP_CLEAN}"
 else
-    echo "Error (${TS}): ${RESP}" > "$STATE_FILE"
-    logger -t nas200-ddns "Update failed (${DDNS_PROVIDER}): ${RESP}"
+    echo "Error (${TS}): ${RESP_CLEAN}" > "$STATE_FILE"
+    logger -t nas200-ddns "Update failed (${DDNS_PROVIDER}): ${RESP_CLEAN}"
 fi

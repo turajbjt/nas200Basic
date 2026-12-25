@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to **NAS200 Basic** are documented in this file. The current release version is tracked in [`VERSION`](VERSION).
+
+---
+
+## [1.0.1] (Beta) — 2026-12-25
+
+### Added
+- **Automated Release Pipeline & Repository Policy**:
+  - Added `AGENTS.md`, `tools/bump_release.py`, and `Makefile` `bump` / `release-bundle` targets (`SHA256SUMS.txt` generation and verification).
+  - Updated `.github/workflows/ci.yml` to auto-increment `VERSION`, run static analysis + unit tests + 8-stage QEMU verification, tag `v<VERSION>`, and publish downloadable GitHub Releases (`releases/latest`) with `nas200-basic-v<VERSION>.bin` and `SHA256SUMS.txt`.
+- **BETA Safety Notices & Complete Documentation Suite**:
+  - Added BETA warnings, top-level Prebuilt Download links in `README.md`, `CHANGELOG.md`, and full guides in `docs/INSTALL.md`, `docs/HARDWARE.md`, `docs/STORAGE.md`, `docs/RECOVERY.md`, `docs/WEBUI.md`, and `docs/CLI.md`.
+
+### Security & Hardening
+- **Web UI & CGI Input Sanitization (`webui/cgi-bin/api`, `webui/cgi-bin/stream`, `webui/index.html`, `webui/app.js`)**:
+  - Separated single-line URL decoding (stripping control bytes including CR/LF) from multiline decoding (`ssh_keys_save` only) and stripped control bytes from JSON output.
+  - Added strict allowlists & bounds for hostnames, octal-free IPv4, ports, emails, workgroups, share/user/file names, 5-field cron schedules, `/mnt/` backup paths, and standard SSH public key lines; enforced `POST` + CSRF + same-origin validation on `logout` and all mutating actions.
+  - Added bounded staging + `trap` cleanup for `cfg_restore` (128 KiB) and `firmware_upgrade` (8 MiB), 8-hour session expiry + symlink blocking + strict HTTP `Range` parsing (`416`) in `stream`, and Content-Security-Policy (`CSP`) + HTML5 input constraints in `index.html` and `S55lighttpd`.
+- **System, C Daemon & Supply-Chain Hardening**:
+  - Pinned and verified Buildroot 2026.02.3 SHA-256 checksum in `docker/Dockerfile`.
+  - Replaced `signal()`/`system()` with `sigaction()` + `fork()`/`execv()` in `nas200-hwmond.c`; enforced `0600` private key creation, CN sanitization, and key buffer zeroization in `nas200-gencert.c`; enabled `-Werror -Wformat=2 -Wshadow -fstack-protector-strong` in `nas200-hwmond.mk`.
+  - Added Tar-Slip/symlink pre-validation in `nas200-cfg restore`, strict `curl --proto`/`--proto-redir` and `0600` credential config files in `nas200-dl`, `nas200-ddns`, and `nas200-mail`, atomic locks in `nas200-ntp` and `nas200-backup`, Dropbear `-j -k` + port validation in `S30ssh`, crontab re-validation in `S60cron`, network/kernel hardening in `sysctl.conf`, and atomic packing + expanded unit/QEMU tests.
+
+---
+
+## [1.0.0] (Beta) — 2026-12-25
+
+### Added
+- Initial modernized standalone 8 MiB NOR flash drop-in firmware for the Linksys NAS200 (RDC R3210 i486SX, 32 MB RAM):
+  - Linux 6.12 LTS + Buildroot 2026.02.3 LTS (`i486-linux-musl`, GCC 14, BusyBox 1.37) with RedBoot `0x0201` boot protocol fixup, NAS200 GPIO/LED/button/fan/buzzer/RTC platform support, and 16 MiB ZRAM swap.
+  - HTTPS Web Management UI (`lighttpd` + `mbedTLS` ECDSA P-256) with session cookies, CSRF protection, File Manager, Media Library (HTTP 206 Range seeking), Download Manager (`curl`), Users & SSH, Shared Folders, Disks & RAID (Separate/JBOD/RAID-1/RAID-0 + stock XFS support), Scheduled & One-Touch Backups, HTTPS DDNS, TLS SMTP alerts, and safe `mtd0`+`mtd1` Web UI upgrades.
+  - Linux in-kernel `ksmbd` (SMB2/SMB3) + Dropbear SSH/SCP + `gesftpserver` SFTP.
+  - Native Python 8 MiB SerComm firmware packer/verifier (`tools/mkfw.py`), ELF dependency audit (`tools/check_elf_deps.py`), unit tests, and 8-stage QEMU `-cpu 486 -m 32` E2E verification harness (`tools/qemu_test.sh`).

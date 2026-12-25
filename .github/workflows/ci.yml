@@ -1,33 +1,45 @@
 name: NAS200 Basic Firmware CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [master, main]
+    tags: ["v*"]
   pull_request:
+    branches: [master, main]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a downloadable GitHub Release (auto-bumps VERSION if already tagged)"
+        type: boolean
+        default: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: nas200basic-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-unit:
     name: "Check 1: Lint, Static Analysis & Unit Tests"
+    if: github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install static analysis tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
 
-      - name: Python syntax & firmware packer unit tests
+      - name: Python syntax & unit tests
         run: |
-          python3 -m py_compile tools/mkfw.py tools/check_elf_deps.py tools/test_mkfw.py
+          python3 -m py_compile tools/mkfw.py tools/check_elf_deps.py tools/bump_release.py tools/test_mkfw.py
           make test-unit
 
       - name: POSIX shell syntax check (sh -n)
         run: |
+          set -e
           for f in \
             buildroot/board/nas200/post-build.sh \
             buildroot/board/nas200/post-fakeroot.sh \
@@ -55,7 +67,9 @@ jobs:
 
       - name: Strict C syntax & FORTIFY_SOURCE=3 check
         run: |
-          gcc -Wall -Wextra -Werror -O2 -D_FORTIFY_SOURCE=3 -fsyntax-only \
+          gcc -Wall -Wextra -Werror -Wformat=2 -Wshadow -O2 \
+            -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -D_FILE_OFFSET_BITS=64 \
+            -fsyntax-only \
             buildroot/package/nas200-hwmond/src/nas200-hwmond.c \
             buildroot/package/nas200-hwmond/src/nas200-led.c
 
@@ -63,54 +77,114 @@ jobs:
     name: "Check 2: Reproducible Build, ELF Audit & 8 MiB Pack"
     needs: lint-and-unit
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      skip_build: ${{ steps.ver.outputs.skip_build }}
+      auto_bumped: ${{ steps.ver.outputs.auto_bumped }}
+      should_release: ${{ steps.ver.outputs.should_release }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve firmware version & auto-increment if needed
+        id: ver
+        run: |
+          SKIP_BUILD="false"
+          AUTO_BUMPED="false"
+          SHOULD_RELEASE="false"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            SHOULD_RELEASE="true"
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            VER="$(tr -d '[:space:]' < VERSION)"
+          else
+            if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "$(git tag --points-at HEAD 'v*')" ]; then
+              echo "Commit is already tagged ($(git tag --points-at HEAD 'v*' | tr '\n' ' ')); skipping duplicate branch build."
+              SKIP_BUILD="true"
+              VER="$(tr -d '[:space:]' < VERSION)"
+            else
+              CUR_VER="$(tr -d '[:space:]' < VERSION)"
+              if git rev-parse -q --verify "refs/tags/v${CUR_VER}" >/dev/null 2>&1; then
+                VER="$(python3 tools/bump_release.py)"
+                AUTO_BUMPED="true"
+                echo "Auto-incremented release version ${CUR_VER} -> ${VER}"
+              else
+                VER="${CUR_VER}"
+              fi
+              if [ "${GITHUB_EVENT_NAME}" = "push" ] && { [ "${GITHUB_REF}" = "refs/heads/master" ] || [ "${GITHUB_REF}" = "refs/heads/main" ]; }; then
+                SHOULD_RELEASE="true"
+              elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${{ inputs.publish_release }}" = "true" ]; then
+                SHOULD_RELEASE="true"
+              fi
+            fi
+          fi
+
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "skip_build=${SKIP_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "auto_bumped=${AUTO_BUMPED}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: version=${VER}, tag=v${VER}, skip_build=${SKIP_BUILD}, auto_bumped=${AUTO_BUMPED}, should_release=${SHOULD_RELEASE}"
 
       - name: Free runner disk space
+        if: steps.ver.outputs.skip_build != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h
 
       - name: Restore Buildroot download & ccache caches
-        uses: actions/cache@v4
+        if: steps.ver.outputs.skip_build != 'true'
+        uses: actions/cache@v6
         with:
           path: |
             dl
             .ccache
-          key: nas200basic-br2026023-${{ hashFiles('buildroot/configs/nas200_basic_defconfig', 'buildroot/board/nas200/linux.config', 'buildroot/board/nas200/busybox.config') }}
+          key: nas200basic-br2026023-${{ hashFiles('buildroot/configs/nas200_basic_defconfig', 'buildroot/board/nas200/linux.config', 'buildroot/board/nas200/busybox.config', 'docker/Dockerfile') }}
           restore-keys: |
             nas200basic-br2026023-
 
       - name: Build Docker Buildroot 2026.02 LTS container
+        if: steps.ver.outputs.skip_build != 'true'
         run: make docker
 
-      - name: Compile firmware, audit ELFs, and pack verified 8 MiB .bin
-        run: make all
+      - name: Compile firmware, audit ELFs, pack 8 MiB .bin & generate SHA256SUMS
+        if: steps.ver.outputs.skip_build != 'true'
+        run: make all release-bundle VERSION="${{ steps.ver.outputs.version }}"
 
       - name: Upload firmware & boot test artifacts
-        uses: actions/upload-artifact@v4
+        if: steps.ver.outputs.skip_build != 'true'
+        uses: actions/upload-artifact@v7
         with:
-          name: nas200-basic-firmware
+          name: nas200-basic-firmware-v${{ steps.ver.outputs.version }}
           path: |
             VERSION
             out/build/images/bzImage
             out/build/images/rootfs.squashfs
             out/release/nas200-basic-v*.bin
+            out/release/SHA256SUMS.txt
           retention-days: 14
 
-  qemu-e2e:
-    name: "Check 3: QEMU i486/32MB End-to-End Verification"
+  qemu-e2e-and-release:
+    name: "Check 3: QEMU i486/32MB Verification & Auto-Release"
     needs: build-and-pack
+    if: needs.build-and-pack.outputs.skip_build != 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Download built firmware artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
-          name: nas200-basic-firmware
+          name: nas200-basic-firmware-v${{ needs.build-and-pack.outputs.version }}
           path: .
 
       - name: Install QEMU i386 & test utilities
@@ -119,10 +193,73 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             qemu-system-x86 e2fsprogs netcat-openbsd curl
 
-      - name: Verify packed 8 MiB .bin image
+      - name: Verify packed 8 MiB .bin image & checksum
         run: |
-          VER="$(cat VERSION)"
+          VER="${{ needs.build-and-pack.outputs.version }}"
           python3 tools/mkfw.py verify "out/release/nas200-basic-v${VER}.bin" --pid assets/nd51.pid
+          (cd out/release && sha256sum -c SHA256SUMS.txt)
 
       - name: Run 8-stage QEMU (-cpu 486 -m 32) end-to-end verification
-        run: bash tools/qemu_test.sh "$(cat VERSION)"
+        run: bash tools/qemu_test.sh "${{ needs.build-and-pack.outputs.version }}"
+
+      - name: Commit auto-bumped version/docs & push release tag
+        if: needs.build-and-pack.outputs.should_release == 'true' && !startsWith(github.ref, 'refs/tags/v')
+        env:
+          VER: ${{ needs.build-and-pack.outputs.version }}
+          TAG: ${{ needs.build-and-pack.outputs.tag }}
+          AUTO_BUMPED: ${{ needs.build-and-pack.outputs.auto_bumped }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "${AUTO_BUMPED}" = "true" ]; then
+            python3 tools/bump_release.py >/dev/null
+            if ! git diff --quiet VERSION README.md webui/index.html CHANGELOG.md; then
+              git add VERSION README.md webui/index.html CHANGELOG.md
+              git commit -m "chore(release): ${TAG} [skip ci]"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+            fi
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" -m "NAS200 Basic ${TAG} (Beta)"
+            git push origin "${TAG}"
+          fi
+
+      - name: Publish downloadable GitHub Release
+        if: needs.build-and-pack.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.build-and-pack.outputs.version }}
+          TAG: ${{ needs.build-and-pack.outputs.tag }}
+        run: |
+          cat > /tmp/release-notes.md <<EOF
+          > **BETA Firmware — Back Up Your SATA Data First.** Keep a 3.3V USB-to-TTL serial adapter (\`38400 8N1\`) on hand for your first flash on physical hardware. See [docs/INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/INSTALL.md) and [docs/RECOVERY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/RECOVERY.md).
+
+          This standalone 8 MiB firmware image passed static analysis (ShellCheck, hardened C compilation), unit tests, ELF dependency auditing, and the full **8-stage QEMU \`-cpu 486 -m 32\`** verification suite (HTTPS redirect, auth + CSRF + input validation, ZRAM + SATA ext4 mount, file upload + HTTP 206 Range streaming, user/config backup, Dropbear SSH, kernel \`ksmbd\` SMB3 negotiate, and in-guest 8 MiB firmware verification).
+
+          ## Downloads
+
+          | File | Size | Purpose |
+          | :--- | :--- | :--- |
+          | \`nas200-basic-v${VER}.bin\` | 8.0 MiB (8,388,608 B) | Drop-in standalone firmware image (verified SerComm \`nd51.pid\` + MD5). Upload via stock Linksys **Administration → Firmware Upgrade** or NAS200 Basic **Firmware & Logs**. |
+          | \`SHA256SUMS.txt\` | <1 KiB | Verify download integrity (\`sha256sum -c SHA256SUMS.txt\`). |
+
+          ## Quick Install (From Stock Linksys NAS200)
+          1. Back up all important data on your SATA drives.
+          2. Verify checksum: \`sha256sum -c SHA256SUMS.txt\`.
+          3. In the stock Linksys NAS200 Web UI (**Administration → Firmware Upgrade**), upload \`nas200-basic-v${VER}.bin\` and wait 1–3 minutes for reboot.
+          4. Connect via **HTTPS** to \`https://<nas-ip>/\` (default Web Admin: **\`admin\` / \`nas200\`**, SSH/SFTP: **\`root\` / \`nas200\`**) and change both passwords immediately under **Users & SSH**.
+
+          Full documentation & changelog: [docs/INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/INSTALL.md) · [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md)
+          EOF
+
+          ASSETS=(
+            "out/release/nas200-basic-v${VER}.bin"
+            "out/release/SHA256SUMS.txt"
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "NAS200 Basic ${TAG} (Beta)" --notes-file /tmp/release-notes.md --latest
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" --title "NAS200 Basic ${TAG} (Beta)" --notes-file /tmp/release-notes.md --latest
+          fi

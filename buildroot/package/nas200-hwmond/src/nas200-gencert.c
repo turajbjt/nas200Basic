@@ -5,9 +5,14 @@
  * Usage: nas200-gencert <cert.pem> <key.pem> [hostname]
  */
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/ecp.h>
@@ -15,6 +20,7 @@
 #include <mbedtls/error.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/x509_crt.h>
 
 static void print_err(const char *step, int ret) {
@@ -23,18 +29,50 @@ static void print_err(const char *step, int ret) {
     fprintf(stderr, "nas200-gencert: %s failed (-0x%04x): %s\n", step, (unsigned)(-ret), buf);
 }
 
-static int write_file(const char *path, const unsigned char *buf, size_t len) {
-    FILE *f = fopen(path, "wb");
-    if (!f) {
+static int write_file_mode(const char *path, const unsigned char *buf, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) {
         perror(path);
         return -1;
     }
-    if (fwrite(buf, 1, len, f) != len) {
-        fclose(f);
+    if (fchmod(fd, mode) != 0) {
+        perror(path);
+        close(fd);
         return -1;
     }
-    fclose(f);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            perror(path);
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) != 0) {
+        perror(path);
+        return -1;
+    }
     return 0;
+}
+
+static void sanitize_cn(const char *in, char *out, size_t out_sz) {
+    size_t j = 0;
+    if (in) {
+        for (size_t i = 0; in[i] != '\0' && j + 1 < out_sz; i++) {
+            unsigned char c = (unsigned char)in[i];
+            if (isalnum(c) || c == '-' || c == '.' || c == '_')
+                out[j++] = (char)c;
+        }
+    }
+    if (j == 0) {
+        snprintf(out, out_sz, "NAS200");
+        return;
+    }
+    out[j] = '\0';
 }
 
 int main(int argc, char **argv) {
@@ -45,10 +83,11 @@ int main(int argc, char **argv) {
 
     const char *cert_path = argv[1];
     const char *key_path = argv[2];
-    const char *host = (argc >= 4 && argv[3][0]) ? argv[3] : "NAS200";
+    char safe_host[49];
+    sanitize_cn((argc >= 4) ? argv[3] : "NAS200", safe_host, sizeof(safe_host));
 
     char subject[128];
-    snprintf(subject, sizeof(subject), "CN=%.48s,O=Linksys NAS200,C=US", host);
+    snprintf(subject, sizeof(subject), "CN=%s,O=Linksys NAS200,C=US", safe_host);
 
     int ret = 1;
     mbedtls_pk_context key;
@@ -58,6 +97,9 @@ int main(int argc, char **argv) {
     unsigned char key_pem[2048];
     unsigned char crt_pem[4096];
     unsigned char serial[8];
+
+    memset(key_pem, 0, sizeof(key_pem));
+    memset(crt_pem, 0, sizeof(crt_pem));
 
     mbedtls_pk_init(&key);
     mbedtls_entropy_init(&entropy);
@@ -115,21 +157,19 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    memset(key_pem, 0, sizeof(key_pem));
     if ((ret = mbedtls_pk_write_key_pem(&key, key_pem, sizeof(key_pem))) != 0) {
         print_err("write_key_pem", ret);
         goto cleanup;
     }
 
-    memset(crt_pem, 0, sizeof(crt_pem));
     if ((ret = mbedtls_x509write_crt_pem(&crt, crt_pem, sizeof(crt_pem),
                                          mbedtls_ctr_drbg_random, &ctr_drbg)) != 0) {
         print_err("write_crt_pem", ret);
         goto cleanup;
     }
 
-    if (write_file(key_path, key_pem, strlen((char *)key_pem)) != 0 ||
-        write_file(cert_path, crt_pem, strlen((char *)crt_pem)) != 0) {
+    if (write_file_mode(key_path, key_pem, strlen((char *)key_pem), 0600) != 0 ||
+        write_file_mode(cert_path, crt_pem, strlen((char *)crt_pem), 0644) != 0) {
         ret = 1;
         goto cleanup;
     }
@@ -137,6 +177,7 @@ int main(int argc, char **argv) {
     ret = 0;
 
 cleanup:
+    mbedtls_platform_zeroize(key_pem, sizeof(key_pem));
     mbedtls_x509write_crt_free(&crt);
     mbedtls_pk_free(&key);
     mbedtls_ctr_drbg_free(&ctr_drbg);
