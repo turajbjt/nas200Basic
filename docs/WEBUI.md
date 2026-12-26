@@ -1,10 +1,10 @@
 # Web Administration UI Guide
 
-NAS200 Basic provides a modern, responsive Light/Dark **HTTPS** management interface served by `lighttpd` + `mbedTLS` (TLS 1.2/1.3, auto-generated ECDSA P-256 certificate).
+NAS200 Basic provides a modern, responsive Light/Dark **HTTPS** management interface served by `lighttpd` + `mbedTLS` (TLS 1.2/1.3, auto-generated ECDSA P-256 certificate with `DNS:<hostname>` and `DNS:<hostname>.local` SAN).
 
 - **URL:** `https://<nas-ip>/` (HTTP port `80` redirects to HTTPS port `443` by default)
-- **Default Login:** `admin` / `nas200` (change immediately under **Users & SSH**)
-- **Security:** `HttpOnly; SameSite=Strict; Secure` 8-hour sessions, CSRF tokens + Same-Origin checks on all `POST` actions (including Sign Out), strict Content-Security-Policy (`CSP`), DOM-safe rendering (zero `innerHTML`), and strict server-side input validation.
+- **Default Login:** `admin` / `nas200` (a persistent security warning banner reminds you to change it immediately under **Users & SSH**)
+- **Security:** `HttpOnly; SameSite=Strict; Secure` 8-hour sessions, per-IP brute-force login throttling (`HTTP 429` lockout after 5 failures in 5 minutes), CSRF tokens + Same-Origin checks on all `POST` actions (including Sign Out), strict Content-Security-Policy (`CSP`), DOM-safe rendering (zero `innerHTML`), and strict server-side input validation.
 
 ---
 
@@ -37,5 +37,5 @@ NAS200 Basic provides a modern, responsive Light/Dark **HTTPS** management inter
   - **Dynamic DNS (HTTPS DDNS):** DuckDNS, No-IP, DynDNS, or custom HTTP(S) URL with **Update DDNS Now**.
   - **Email Alerts (TLS SMTP):** STARTTLS (587), SMTPS (465), or LAN plain SMTP with **Send Test Email**.
 - **Firmware & Logs:**
-  - Upload and verify an 8 MiB `.bin` firmware image (`mtd0` + `mtd1` upgrade; preserves `mtd2` config and `mtd3` RedBoot).
+  - Upload and verify an 8 MiB `.bin` firmware image (RAM-staged flasher verifies `mtd0` + `mtd1` read-back MD5s and reboots from RAM; preserves `mtd2` config and `mtd3` RedBoot).
   - Download encrypted/compressed config backup (`.tar.gz`), restore config backup, Factory Reset, Reboot, Power Off, and view live system logs.

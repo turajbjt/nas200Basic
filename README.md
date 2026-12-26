@@ -11,7 +11,7 @@ Its goal is strictly to bring the original stock Linksys NAS200 abilities to mod
 
 ## Download Prebuilt Firmware
 
-Prebuilt, QEMU-verified firmware images are published automatically on **GitHub Releases** (currently 1.0.2):
+Prebuilt, QEMU-verified firmware images are published automatically on **GitHub Releases** (currently 1.1.0):
 
 > **[Download the Latest NAS200 Basic Release](https://github.com/turajbjt/nas200Basic/releases/latest)**
 

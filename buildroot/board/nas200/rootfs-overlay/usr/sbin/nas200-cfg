@@ -4,7 +4,7 @@
 # Binary layout on /dev/mtd2:
 #   Bytes 0..3   : ASCII magic "N2BC"
 #   Bytes 4..7   : Unsigned 32-bit big-endian payload length
-#   Bytes 8..15  : 8-char ASCII hex cksum/md5-prefix of payload
+#   Bytes 8..15  : 8-char ASCII hex md5-prefix of payload
 #   Bytes 16..   : gzip-compressed tar archive of /var/nas200/cfg/
 #
 # On systems without /dev/mtd2 (e.g. QEMU without NOR flash), falls back cleanly
@@ -15,12 +15,19 @@ set -eu
 CFG_DIR="/var/nas200/cfg"
 MTD_DEV="/dev/mtd2"
 FALLBACK_IMG="/tmp/nas200-mtd2.bin"
+LOCK_FILE="/var/lock/nas200-cfg.lock"
 MAX_PAYLOAD=122880  # 120 KiB safety margin inside 128 KiB mtd2
 
 log() { logger -t nas200-cfg "$*" 2>/dev/null || echo "nas200-cfg: $*"; }
 
+acquire_lock() {
+    mkdir -p /var/lock
+    exec 8>"$LOCK_FILE"
+    flock 8
+}
+
 init_defaults() {
-    mkdir -p "${CFG_DIR}/auth" "${CFG_DIR}/ssl" "${CFG_DIR}/dropbear" "${CFG_DIR}/ksmbd"
+    mkdir -p "${CFG_DIR}/auth" "${CFG_DIR}/ssl" "${CFG_DIR}/dropbear" "${CFG_DIR}/ksmbd" "${CFG_DIR}/ssh"
 
     cat > "${CFG_DIR}/system.conf" <<'EOF'
 HOSTNAME="NAS200"
@@ -68,6 +75,9 @@ EOF
     : > "${CFG_DIR}/backups.conf"
     : > "${CFG_DIR}/downloads.conf"
     : > "${CFG_DIR}/ssh_authorized_keys"
+    : > "${CFG_DIR}/ssh/authorized_keys"
+    chmod 0700 "${CFG_DIR}/ssh"
+    chmod 0600 "${CFG_DIR}/ssh/authorized_keys"
 
     # Default web admin password hash (admin:nas200) using SHA-256 salted format
     # Stored as user:salt:sha256(salt:pass)
@@ -76,10 +86,17 @@ EOF
     printf 'admin:%s:%s\n' "$SALT" "$HASH" > "${CFG_DIR}/webpasswd"
     chmod 0600 "${CFG_DIR}/webpasswd"
 
-    # Seed auth files from SquashFS defaults
-    cp -f /etc/passwd "${CFG_DIR}/auth/passwd"
-    cp -f /etc/shadow "${CFG_DIR}/auth/shadow"
-    cp -f /etc/group  "${CFG_DIR}/auth/group"
+    # Seed auth files from SquashFS defaults (overwrite in-place if bind-mounted)
+    for f in passwd shadow group; do
+        if [ ! -e "${CFG_DIR}/auth/${f}" ]; then
+            cp -f "/etc/${f}" "${CFG_DIR}/auth/${f}"
+        else
+            # Reset from /etc only if not already bind-mounted over /etc
+            if ! mountpoint -q "/etc/${f}" 2>/dev/null; then
+                cp -f "/etc/${f}" "${CFG_DIR}/auth/${f}"
+            fi
+        fi
+    done
     chmod 0600 "${CFG_DIR}/auth/shadow"
 }
 
@@ -96,7 +113,7 @@ verify_archive_safe() {
     ARCHIVE="$1"
     LIST="$(tar -tzf "$ARCHIVE" 2>/dev/null)" || return 1
     [ -n "$LIST" ] || return 1
-    # Reject absolute paths, parent traversal, or unexpected control characters
+    # Reject absolute paths or parent traversal
     printf '%s\n' "$LIST" | while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         case "$entry" in
@@ -108,6 +125,22 @@ verify_archive_safe() {
     if printf '%s\n' "$VLIST" | grep -qE '^[lcbph]'; then
         return 1
     fi
+    return 0
+}
+
+verify_blob_header() {
+    SRC="$1"
+    EXP_LEN="$2"
+    EXP_HASH="$3"
+    MAGIC="$(dd if="$SRC" bs=1 count=4 2>/dev/null || true)"
+    [ "$MAGIC" = "N2BC" ] || return 1
+    LEN_HEX="$(dd if="$SRC" bs=1 skip=4 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    LEN="$(printf '%d' "0x${LEN_HEX}" 2>/dev/null || echo 0)"
+    [ "$LEN" -eq "$EXP_LEN" ] || return 1
+    STORED_HASH="$(dd if="$SRC" bs=1 skip=8 count=8 2>/dev/null || true)"
+    [ "$STORED_HASH" = "$EXP_HASH" ] || return 1
+    CALC_HASH="$(dd if="$SRC" bs=1 skip=16 count="$LEN" 2>/dev/null | md5sum | awk '{print substr($1,1,8)}')"
+    [ "$CALC_HASH" = "$EXP_HASH" ] || return 1
     return 0
 }
 
@@ -168,12 +201,14 @@ cmd_load() {
     sync_auth_to_etc
 }
 
-cmd_save() {
+save_unlocked() {
     mkdir -p "${CFG_DIR}/auth"
-    # Snapshot current auth files
-    cp -f /etc/passwd "${CFG_DIR}/auth/passwd" 2>/dev/null || true
-    cp -f /etc/shadow "${CFG_DIR}/auth/shadow" 2>/dev/null || true
-    cp -f /etc/group  "${CFG_DIR}/auth/group"  2>/dev/null || true
+    # Snapshot current auth files (avoid self-copy when bind-mounted)
+    for f in passwd shadow group; do
+        if ! mountpoint -q "/etc/${f}" 2>/dev/null; then
+            cp -f "/etc/${f}" "${CFG_DIR}/auth/${f}" 2>/dev/null || true
+        fi
+    done
 
     TMP_TGZ="/tmp/.cfg_save.$$.tgz"
     TMP_BLOB="/tmp/.cfg_save.$$.bin"
@@ -201,27 +236,45 @@ cmd_save() {
     if [ -c "$MTD_DEV" ] && command -v flash_erase >/dev/null 2>&1; then
         flash_erase "$MTD_DEV" 0 0 >/dev/null 2>&1
         dd if="$TMP_BLOB" of="$MTD_DEV" bs=4096 conv=sync 2>/dev/null
-        log "Saved persistent config to ${MTD_DEV} (${LEN} bytes)"
+        if ! verify_blob_header "$MTD_DEV" "$LEN" "$HASH8"; then
+            log "ERROR: ${MTD_DEV} read-back verification failed!"
+            return 1
+        fi
+        log "Saved and verified persistent config on ${MTD_DEV} (${LEN} bytes)"
     else
-        cp -f "$TMP_BLOB" "$FALLBACK_IMG"
+        cp -f "$TMP_BLOB" "${FALLBACK_IMG}.tmp"
+        mv -f "${FALLBACK_IMG}.tmp" "$FALLBACK_IMG"
         log "Saved persistent config to ${FALLBACK_IMG} (${LEN} bytes)"
     fi
     rm -f "$TMP_BLOB"
     trap - EXIT
 }
 
+cmd_save() {
+    acquire_lock
+    save_unlocked
+}
+
 cmd_reset() {
+    acquire_lock
     if [ -c "$MTD_DEV" ] && command -v flash_erase >/dev/null 2>&1; then
         flash_erase "$MTD_DEV" 0 0 >/dev/null 2>&1
     fi
     rm -f "$FALLBACK_IMG"
+    # Unmount bind-mounted auth files cleanly so defaults re-seed from SquashFS /etc
+    for f in passwd shadow group; do
+        mountpoint -q "/etc/${f}" 2>/dev/null && umount "/etc/${f}" 2>/dev/null || true
+    done
+    rm -rf "${CFG_DIR}"
     init_defaults
-    cmd_save
+    sync_auth_to_etc
+    save_unlocked
     log "Factory defaults restored"
 }
 
 cmd_backup() {
     OUT="${1:?Usage: nas200-cfg backup <output.tar.gz>}"
+    acquire_lock
     umask 077
     tar -czf "$OUT" -C "${CFG_DIR}" .
 }
@@ -250,10 +303,44 @@ cmd_restore() {
         echo "Configuration archive contains disallowed symlinks" >&2
         return 1
     fi
-    rm -rf "${CFG_DIR}"
-    mv "$TMP_CHK" "${CFG_DIR}"
+
+    acquire_lock
+    mkdir -p "${CFG_DIR}/auth" "${CFG_DIR}/ssl" "${CFG_DIR}/dropbear" "${CFG_DIR}/ksmbd" "${CFG_DIR}/ssh"
+
+    # Update auth files IN-PLACE so active /etc/{passwd,shadow,group} bind-mounts never hit EBUSY
+    for f in passwd shadow group; do
+        if [ -f "${TMP_CHK}/auth/${f}" ] && [ ! -L "${TMP_CHK}/auth/${f}" ]; then
+            cat "${TMP_CHK}/auth/${f}" > "${CFG_DIR}/auth/${f}"
+        fi
+    done
+    chmod 0600 "${CFG_DIR}/auth/shadow" 2>/dev/null || true
+
+    # Replace remaining config files and directories cleanly without touching ${CFG_DIR}/auth
+    for item in "${CFG_DIR}"/*; do
+        [ -e "$item" ] || continue
+        [ "$(basename "$item")" = "auth" ] && continue
+        rm -rf "$item"
+    done
+    for item in "${TMP_CHK}"/*; do
+        [ -e "$item" ] || continue
+        [ "$(basename "$item")" = "auth" ] && continue
+        cp -a "$item" "${CFG_DIR}/"
+    done
+
+    mkdir -p "${CFG_DIR}/ssh"
+    chmod 0700 "${CFG_DIR}/ssh"
+    if [ -f "${CFG_DIR}/ssh_authorized_keys" ]; then
+        cp -f "${CFG_DIR}/ssh_authorized_keys" "${CFG_DIR}/ssh/authorized_keys"
+        chmod 0600 "${CFG_DIR}/ssh/authorized_keys"
+    fi
+    chmod 0600 "${CFG_DIR}/webpasswd" 2>/dev/null || true
+    chmod 0600 "${CFG_DIR}/ssl/key.pem" "${CFG_DIR}/ssl/server.pem" 2>/dev/null || true
+
+    rm -rf "$TMP_CHK"
     trap - EXIT
-    cmd_save
+    sync_auth_to_etc
+    save_unlocked
+    log "Configuration restored and saved"
 }
 
 case "${1:-}" in

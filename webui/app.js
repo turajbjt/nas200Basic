@@ -163,6 +163,8 @@
     const d = await apiGet('status');
     $('#top-hostname').textContent = d.hostname;
     $('#top-version').textContent = `v${d.version}`;
+    const banner = $('#default-pw-banner');
+    if (banner) banner.hidden = !d.default_password;
 
     const setKV = (id, rows) => {
       const dl = $(id);
@@ -652,6 +654,8 @@
     const fd = new FormData(e.currentTarget);
     await apiPost('admin_password', Object.fromEntries(fd));
     e.currentTarget.reset();
+    const banner = $('#default-pw-banner');
+    if (banner) banner.hidden = true;
     toast('Password updated and saved to flash');
   });
   $('#form-ssh-keys').addEventListener('submit', async (e) => {
@@ -812,6 +816,8 @@
   });
 
   $('#btn-logs-refresh').addEventListener('click', () => loadLogs());
+  const gotoPw = $('#btn-goto-password');
+  if (gotoPw) gotoPw.addEventListener('click', () => switchView('users'));
 
   initAuth();
 })();

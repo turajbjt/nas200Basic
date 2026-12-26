@@ -202,7 +202,7 @@ jobs:
           python3 tools/mkfw.py verify "out/release/nas200-basic-v${VER}.bin" --pid assets/nd51.pid
           (cd out/release && sha256sum -c SHA256SUMS.txt)
 
-      - name: Run 8-stage QEMU (-cpu 486 -m 32) end-to-end verification
+      - name: Run 10-stage QEMU (-cpu 486 -m 32, no387) end-to-end verification
         run: bash tools/qemu_test.sh "${{ needs.build-and-pack.outputs.version }}"
 
       - name: Commit auto-bumped version/docs & push release tag
@@ -241,7 +241,7 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           > **BETA Firmware — Back Up Your SATA Data First.** Keep a 3.3V USB-to-TTL serial adapter (\`38400 8N1\`) on hand for your first flash on physical hardware. See [docs/INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/INSTALL.md) and [docs/RECOVERY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/RECOVERY.md).
 
-          This standalone 8 MiB firmware image passed static analysis (ShellCheck, hardened C compilation), unit tests, ELF dependency auditing, and the full **8-stage QEMU \`-cpu 486 -m 32\`** verification suite (HTTPS redirect, auth + CSRF + input validation, ZRAM + SATA ext4 mount, file upload + HTTP 206 Range streaming, user/config backup, Dropbear SSH, kernel \`ksmbd\` SMB3 negotiate, and in-guest 8 MiB firmware verification).
+          This standalone 8 MiB firmware image passed static analysis (ShellCheck, hardened C compilation), unit tests, ELF dependency auditing, and the full **10-stage QEMU \`-cpu 486 -m 32\` (\`no387\` i486SX FPU-emulated)** verification suite (HTTPS redirect + TLS SAN cert, auth + CSRF + input validation, ZRAM + SATA ext4 mount, file upload + HTTP 206 Range streaming, user/config backup, Dropbear SSH, kernel \`ksmbd\` SMB3 negotiate, in-guest 8 MiB firmware verification, brute-force \`429\` lockout, and bind-mount-safe config restore).
 
           ## Downloads
 

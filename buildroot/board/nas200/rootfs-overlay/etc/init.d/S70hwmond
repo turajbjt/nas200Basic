@@ -1,13 +1,20 @@
 #!/bin/sh
-# S70hwmond: start button monitor, mark system ready, play startup ready chime
+# S70hwmond: start button monitor, hardware watchdog feeder, ready LED & chime
 case "$1" in
     start)
         /usr/sbin/nas200-hwmond &
+        if [ -c /dev/watchdog ]; then
+            # Feed hardware watchdog every 10s with 30s hardware timeout
+            /sbin/watchdog -t 10 -T 30 /dev/watchdog 2>/dev/null || true
+            logger -t nas200 "Hardware watchdog armed on /dev/watchdog (30s timeout)"
+        fi
         /usr/bin/nas200-led ready 2>/dev/null || true
         /usr/bin/nas200-led beep2 2>/dev/null || true
         logger -t nas200 "NAS200 Basic boot complete"
         ;;
     stop)
+        # Gracefully stop watchdog first so magic-close ('V') disarms reset during poweroff
+        killall -TERM watchdog 2>/dev/null || true
         killall nas200-hwmond 2>/dev/null || true
         ;;
 esac

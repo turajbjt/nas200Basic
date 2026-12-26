@@ -9,7 +9,7 @@ case "$1" in
         mkdir -p /var/log /var/run /var/lock /var/tmp /var/nas200/uploads /var/nas200/cfg/ssh /mnt/volumes /mnt/usb /mnt/shares
 
         # Load hardware, network, storage, ZRAM, and USB modules
-        for mod in r6040 ne2k-pci sata_sil i2c-gpio rtc-s35390a leds-gpio ledtrig-timer \
+        for mod in icplus r6040 ne2k-pci sata_sil i2c-gpio rtc-s35390a leds-gpio ledtrig-timer \
                    gpio_keys_polled rdc321x_wdt zram ehci-pci ohci-pci uhci-hcd usb-storage af_packet; do
             modprobe "$mod" 2>/dev/null || true
         done

@@ -6,15 +6,15 @@ NAS200 Basic targets the **Linksys NAS200** (SerComm ND51 hardware platform) run
 
 | Component | Details |
 | :--- | :--- |
-| **SoC / CPU** | RDC R3210 (`i486SX`, 32-bit x86, no FPU; kernel compiled with `CONFIG_M486SX` + FPU emulation) |
+| **SoC / CPU** | RDC R3210 (`i486SX`, 32-bit x86, no FPU; kernel compiled with `CONFIG_M486SX=y` + `CONFIG_MATH_EMULATION=y`) |
 | **RAM** | 32 MiB SDRAM + 16 MiB LZ4/ZRAM compressed swap (`S01early`) |
 | **Internal Flash** | 8 MiB CFI NOR Flash (`0xff800000–0xffffffff`) |
 | **Bootloader** | Stock RedBoot (32-bit x86 boot protocol `0x0201`, preserved read-only in `mtd3`) |
 | **SATA Controller** | Silicon Image SiL3512 PCI 2-port SATA (`sata_sil`) supporting GPT > 2 TB drives |
-| **Ethernet NIC** | RDC R6040 10/100 Fast Ethernet (`r6040`) — factory MAC read from `mtd3` offset `0x1f9f0` |
+| **Ethernet NIC** | RDC R6040 10/100 Fast Ethernet (`r6040` + `icplus` PHY) — factory MAC read from `mtd3` offset `0x1f9f0` |
 | **USB Ports** | 2× USB 2.0 host ports (EHCI / OHCI) for external drives & One-Touch Backup |
 | **RTC** | Seiko S-35390A I²C real-time clock on bit-banged RDC321x GPIO (`rtc-s35390a`) |
-| **Hardware Watchdog** | RDC321x watchdog timer |
+| **Hardware Watchdog** | RDC321x watchdog timer (`rdc321x_wdt`, fed every 10s with 30s timeout by `S70hwmond`, disarmed cleanly on shutdown/upgrade) |
 
 ## 8 MiB NOR Flash Partition Map
 

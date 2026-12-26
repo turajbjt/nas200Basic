@@ -157,6 +157,35 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
+    /* Include Subject Alternative Name (DNS:<hostname>, DNS:nas200.local) for modern browsers */
+    char san_host_lower[64];
+    size_t slen = strlen(safe_host);
+    for (size_t i = 0; i < slen && i + 1 < sizeof(san_host_lower); i++)
+        san_host_lower[i] = (char)tolower((unsigned char)safe_host[i]);
+    san_host_lower[slen < sizeof(san_host_lower) ? slen : sizeof(san_host_lower) - 1] = '\0';
+
+    char san_local[72];
+    snprintf(san_local, sizeof(san_local), "%s.local", san_host_lower);
+
+    mbedtls_x509_san_list san_entry2;
+    mbedtls_x509_san_list san_entry1;
+    memset(&san_entry1, 0, sizeof(san_entry1));
+    memset(&san_entry2, 0, sizeof(san_entry2));
+
+    san_entry1.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+    san_entry1.node.san.unstructured_name.p = (unsigned char *)san_host_lower;
+    san_entry1.node.san.unstructured_name.len = strlen(san_host_lower);
+
+    san_entry2.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+    san_entry2.node.san.unstructured_name.p = (unsigned char *)san_local;
+    san_entry2.node.san.unstructured_name.len = strlen(san_local);
+    san_entry1.next = &san_entry2;
+
+    if ((ret = mbedtls_x509write_crt_set_subject_alternative_name(&crt, &san_entry1)) != 0) {
+        print_err("set_subject_alternative_name", ret);
+        goto cleanup;
+    }
+
     if ((ret = mbedtls_pk_write_key_pem(&key, key_pem, sizeof(key_pem))) != 0) {
         print_err("write_key_pem", ret);
         goto cleanup;

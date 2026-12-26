@@ -4,6 +4,18 @@ All notable changes to **NAS200 Basic** are documented in this file. The current
 
 ---
 
+## [1.1.0] (Beta) — 2026-12-26
+
+### Changed
+- Enabled Linux x86 FPU emulation (`CONFIG_MODIFY_LDT_SYSCALL=y` + `CONFIG_MATH_EMULATION=y`) for physical no-FPU RDC R3210 (i486SX) compatibility and added `CONFIG_ICPLUS_PHY=m`.
+- Hardened `nas200-upgrade` into a RAM-staged flasher (copies musl `libc.so`, `busybox`, `flash_erase`, and `nas200-led` into `/tmp`, disarms watchdog, verifies `mtd0`/`mtd1` read-back MD5s, and calls `reboot -f` from RAM) and added smart SATA/tmpfs upload staging.
+- Activated hardware watchdog feeding (`/dev/watchdog`, 10s kick / 30s timeout) in `S70hwmond` with clean disarm on shutdown/upgrade.
+- Hardened `nas200-cfg` with `flock` locking, bind-mount-safe `restore` (in-place `auth/` update without `EBUSY`), and `mtd2` read-back checksum verification; hardened `nas200-storage` to abort `set-mode` and `fsck` cleanly if volumes are busy.
+- Added per-IP login brute-force throttling (HTTP 429 lockout after 5 failures), default-password security warning banner in the Web UI, and Subject Alternative Name (`DNS:<hostname>`, `DNS:<hostname>.local`) to `nas200-gencert` ECDSA certificates.
+- Expanded QEMU CI verification to a 10-stage `no387` (i486SX FPU-emulated) suite testing SAN certs, default-password warning, brute-force lockout, and `cfg_restore`.
+
+---
+
 ## [1.0.2] (Beta) — 2026-12-26
 
 ### Changed

@@ -50,11 +50,11 @@ SSH_PORT=18022
 SMB_PORT=18445
 SERIAL_LOG="${WORKDIR}/serial.log"
 
-echo "=== Booting NAS200 Basic v${VERSION} in QEMU (-cpu 486 -m 32) ==="
+echo "=== Booting NAS200 Basic v${VERSION} in QEMU (-cpu 486 -m 32, no387 i486SX FPU emulation) ==="
 qemu-system-i386 \
     -cpu 486 -m 32 -nographic -no-reboot \
     -kernel "$BZIMAGE" \
-    -append "console=ttyS0,38400 root=/dev/sda rootfstype=squashfs ro" \
+    -append "console=ttyS0,38400 root=/dev/sda rootfstype=squashfs ro no387" \
     -drive "file=${ROOT_IMG},format=raw,if=ide,index=0,media=disk" \
     -drive "file=${DISK1},format=raw,if=ide,index=1,media=disk" \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:80,hostfwd=tcp:127.0.0.1:${HTTPS_PORT}-:443,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${SMB_PORT}-:445" \
@@ -84,10 +84,21 @@ if [ "$READY" -ne 1 ]; then
     exit 1
 fi
 
-echo "=== Test 1: HTTP -> HTTPS redirect ==="
+echo "=== Test 1: HTTP -> HTTPS redirect & TLS SAN certificate ==="
 REDIR="$(curl -sSI --max-time 15 "http://127.0.0.1:${HTTP_PORT}/" | tr -d '\r')"
 printf '%s' "$REDIR" | grep -qiE '^Location: https://' || { echo "FAIL: Missing HTTPS redirect"; echo "$REDIR"; exit 1; }
-echo "PASS: HTTP redirects to HTTPS"
+python3 - "$HTTPS_PORT" <<'PYEOF'
+import socket, ssl, sys
+port = int(sys.argv[1])
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(("127.0.0.1", port), timeout=15) as sock:
+    with ctx.wrap_socket(sock, server_hostname="nas200.local") as ssock:
+        der = ssock.getpeercert(binary_form=True)
+assert b"nas200.local" in der, "TLS certificate missing nas200.local SAN extension"
+PYEOF
+echo "PASS: HTTP redirects to HTTPS and TLS cert includes nas200.local SAN"
 
 echo "=== Test 2: HTTPS Web UI, Auth Gate, Sign-in & CSRF Enforcement ==="
 INDEX_HTML="$(curl -ksS "https://127.0.0.1:${HTTPS_PORT}/")"
@@ -124,6 +135,7 @@ import sys, json
 raw = sys.stdin.read()
 d = json.loads(raw)
 assert d["ok"] is True
+assert d["default_password"] is True, f"Expected default_password=true on fresh boot: {d}"
 assert d["services"]["https"] is True
 assert d["services"]["ssh"] is True, f"SSH not running: {d}"
 assert d["services"]["smb"] is True, f"ksmbd SMB not running: {d}"
@@ -205,4 +217,21 @@ UPG_RES="$(curl -ksS --max-time 300 -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -X P
 printf '%s' "$UPG_RES" | grep -q 'Firmware verified OK' || { echo "FAIL: firmware_upgrade verification: $UPG_RES"; exit 1; }
 echo "PASS: In-guest nas200-upgrade verified full 8 MiB .bin (headers, 70B nd51.pid, MD5)"
 
-echo "=== ALL 8 QEMU i486/32MB VERIFICATION TESTS PASSED ==="
+echo "=== Test 9: Login Brute-Force Throttling (HTTP 429) ==="
+for attempt in 1 2 3 4 5; do
+    BAD_CODE="$(curl -ksS -o /dev/null -w '%{http_code}' -X POST -d "username=admin&password=wrongpass${attempt}" \
+        "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=login")"
+    [ "$BAD_CODE" = "401" ] || { echo "FAIL: Attempt ${attempt} returned ${BAD_CODE} (expected 401)"; exit 1; }
+done
+LOCK_CODE="$(curl -ksS -o /dev/null -w '%{http_code}' -X POST -d "username=admin&password=nas200" \
+    "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=login")"
+[ "$LOCK_CODE" = "429" ] || { echo "FAIL: 6th login returned ${LOCK_CODE} (expected 429 lockout)"; exit 1; }
+echo "PASS: Brute-force lockout returned HTTP 429 after 5 failed attempts"
+
+echo "=== Test 10: Config Restore (cfg_restore) Bind-Mount-Safe Round-Trip ==="
+RST_RES="$(curl -ksS -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -X POST --data-binary @"$CFG_TGZ" \
+    "https://127.0.0.1:${HTTPS_PORT}/cgi-bin/api?action=cfg_restore")"
+printf '%s' "$RST_RES" | grep -q '"ok":true' || { echo "FAIL: cfg_restore failed: $RST_RES"; exit 1; }
+echo "PASS: cfg_restore succeeded cleanly over active bind-mounted /etc auth files"
+
+echo "=== ALL 10 QEMU i486SX (no387/32MB) VERIFICATION TESTS PASSED ==="

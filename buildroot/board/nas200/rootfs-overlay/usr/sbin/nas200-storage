@@ -167,11 +167,24 @@ cmd_mount_all() {
 
 cmd_umount_all() {
     sync
+    # Detach lighttpd upload staging symlink from SATA before unmounting volumes
+    if [ -L /var/nas200/uploads ]; then
+        rm -f /var/nas200/uploads
+        mkdir -p /var/nas200/uploads
+    fi
+    FAILED=0
     for m in "${VOL_ROOT}"/* "${USB_ROOT}"/*; do
         [ -d "$m" ] || continue
-        mountpoint -q "$m" && umount "$m" 2>/dev/null || true
+        if mountpoint -q "$m" 2>/dev/null; then
+            if ! umount "$m" 2>/dev/null; then
+                FAILED=1
+                log "WARNING: Failed to unmount busy volume ${m}"
+            fi
+        fi
     done
+    [ "$FAILED" -eq 0 ] || return 1
     mdadm --stop --scan >/dev/null 2>&1 || true
+    return 0
 }
 
 cmd_configure_mode() {
@@ -189,8 +202,14 @@ cmd_configure_mode() {
     fi
 
     log "Reconfiguring disks to mode=${MODE} (disks: ${DISKS})"
+    /etc/init.d/S60cron stop 2>/dev/null || true
     /etc/init.d/S40ksmbd stop 2>/dev/null || true
-    cmd_umount_all
+    if ! cmd_umount_all; then
+        /etc/init.d/S40ksmbd start 2>/dev/null || true
+        /etc/init.d/S60cron start 2>/dev/null || true
+        echo "One or more storage volumes are busy; close active file transfers/SSH sessions and retry." >&2
+        exit 1
+    fi
 
     # Wipe old signatures and create clean GPT partition spanning each disk
     for d in $DISKS; do
@@ -220,6 +239,7 @@ cmd_configure_mode() {
 
     cmd_mount_all
     /etc/init.d/S40ksmbd start 2>/dev/null || true
+    /etc/init.d/S60cron start 2>/dev/null || true
     log "Disk configuration '${MODE}' complete"
 }
 
@@ -228,13 +248,28 @@ cmd_fsck() {
     [ -b "$TARGET" ] || { echo "Device not found: $TARGET" >&2; exit 1; }
     FST="$(blkid -o value -s TYPE "$TARGET" 2>/dev/null || true)"
     MNT="$(awk -v d="$TARGET" '$1==d {print $2; exit}' /proc/mounts)"
-    [ -n "$MNT" ] && umount "$MNT" 2>/dev/null || true
+    if [ -n "$MNT" ]; then
+        /etc/init.d/S40ksmbd stop 2>/dev/null || true
+        if [ -L /var/nas200/uploads ]; then
+            rm -f /var/nas200/uploads
+            mkdir -p /var/nas200/uploads
+        fi
+        if ! umount "$MNT" 2>/dev/null; then
+            /etc/init.d/S40ksmbd start 2>/dev/null || true
+            echo "Volume ${MNT} is busy; cannot run filesystem check while mounted" >&2
+            exit 1
+        fi
+    fi
     case "$FST" in
         ext4|ext3|ext2) e2fsck -p "$TARGET" || true ;;
         vfat|fat*)      fsck.fat -a "$TARGET" || true ;;
         *)              echo "Filesystem check not available for ${FST:-unknown}" ;;
     esac
-    [ -n "$MNT" ] && mount_fs "$TARGET" "$MNT" || true
+    if [ -n "$MNT" ]; then
+        mount_fs "$TARGET" "$MNT" || true
+        sync_shares
+        /etc/init.d/S40ksmbd start 2>/dev/null || true
+    fi
 }
 
 cmd_format_usb() {

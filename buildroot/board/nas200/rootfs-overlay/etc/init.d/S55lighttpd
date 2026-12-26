@@ -8,11 +8,16 @@ PIDFILE="/var/run/lighttpd.pid"
 
 gen_conf() {
     mkdir -p /var/nas200/uploads /var/log/lighttpd
+    if [ -L /var/nas200/uploads ]; then
+        UPLOAD_DIRS='( "/var/nas200/uploads", "/tmp" )'
+    else
+        UPLOAD_DIRS='( "/tmp", "/var/nas200/uploads" )'
+    fi
     cat > "$CONF" <<EOF
 server.document-root = "/www"
 server.port = 80
 server.pid-file = "${PIDFILE}"
-server.upload-dirs = ( "/var/nas200/uploads", "/tmp" )
+server.upload-dirs = ${UPLOAD_DIRS}
 server.max-request-size = 1048576
 server.stream-request-body = 2
 server.stream-response-body = 2

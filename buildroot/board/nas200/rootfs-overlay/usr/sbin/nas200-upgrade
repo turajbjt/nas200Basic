@@ -1,7 +1,9 @@
 #!/bin/sh
-# nas200-upgrade - Direct 8 MiB SerComm .bin firmware verifier and safe flasher.
+# nas200-upgrade - Direct 8 MiB SerComm .bin firmware verifier and safe RAM-staged flasher.
 # Verifies exact size (8 MiB), bzImage magic, SquashFS magic, SerComm PID footer,
-# and full MD5 checksum BEFORE erasing/flashing ONLY mtd0 (Kernel) and mtd1 (RootFS).
+# and full MD5 checksum BEFORE staging all flash binaries + musl libc into /tmp RAM,
+# stopping daemons (including watchdog), erasing/flashing ONLY mtd0 (Kernel) and
+# mtd1 (RootFS), verifying flash read-back MD5s, and calling reboot -f from RAM.
 # mtd2 (saved user config) and mtd3 (RedBoot + factory MAC) are NEVER modified.
 
 set -eu
@@ -64,23 +66,101 @@ if [ ! -c /dev/mtd0 ] || [ ! -c /dev/mtd1 ]; then
     exit 0
 fi
 
-logger -t nas200-upgrade "Verified firmware (MD5=${CALC_MD5}); flashing mtd0 + mtd1..."
+# Prevent concurrent firmware flashes
+LOCKFILE="/var/lock/nas200-upgrade.lock"
+mkdir -p /var/lock
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+    echo "Another firmware upgrade is already in progress" >&2
+    exit 1
+fi
+
+# Precompute expected partition MD5s before staging
+MTD0_MD5="$(dd if="$IMG" bs=65536 count=28 2>/dev/null | md5sum | awk '{print $1}')"
+MTD1_MD5="$(dd if="$IMG" bs=65536 skip=28 count=96 2>/dev/null | md5sum | awk '{print $1}')"
+
+# Stage musl libc + busybox + flash_erase + nas200-led entirely into /tmp RAM
+# so erasing/writing live SquashFS on /dev/mtd1 NEVER faults in overwritten pages.
+STAGE="/tmp/nas200-flash-stage"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp -f /lib/libc.so "$STAGE/libc.so"
+cp -f /bin/busybox "$STAGE/busybox"
+cp -f /usr/sbin/flash_erase "$STAGE/flash_erase"
+cp -f /usr/bin/nas200-led "$STAGE/nas200-led"
+chmod 0755 "$STAGE/libc.so" "$STAGE/busybox" "$STAGE/flash_erase" "$STAGE/nas200-led"
+
+# Keep firmware image accessible to RAM-staged flasher without duplicating 8 MiB in /tmp
+case "$IMG" in
+    /tmp/*)
+        mv -f "$IMG" "$STAGE/firmware.bin"
+        FLASH_IMG="$STAGE/firmware.bin"
+        ;;
+    *)
+        FLASH_IMG="$IMG"
+        ;;
+esac
+
+cat > "$STAGE/do-flash.sh" <<EOF
+#!/bin/sh
+STAGE="${STAGE}"
+IMG="${FLASH_IMG}"
+MTD0_MD5="${MTD0_MD5}"
+MTD1_MD5="${MTD1_MD5}"
+LD="\${STAGE}/libc.so"
+BB="\${STAGE}/busybox"
+FE="\${STAGE}/flash_erase"
+LED="\${STAGE}/nas200-led"
+
+run_bb() { "\$LD" --library-path "\$STAGE" "\$BB" "\$@"; }
+run_fe() { "\$LD" --library-path "\$STAGE" "\$FE" "\$@"; }
+run_led() { "\$LD" --library-path "\$STAGE" "\$LED" "\$@" 2>/dev/null || true; }
+
+# Allow CGI HTTP 200 response to flush before stopping lighttpd
+run_bb sleep 2
+
+run_led upgrading
+
+# Stop daemons BEFORE touching NOR flash (stopping S70hwmond disarms /dev/watchdog!)
+for svc in /etc/init.d/S70hwmond /etc/init.d/S60cron /etc/init.d/S55lighttpd /etc/init.d/S40ksmbd /etc/init.d/S30ssh; do
+    [ -x "\$svc" ] && "\$svc" stop 2>/dev/null || true
+done
+run_bb sync
+
+# From this point on, use ONLY RAM-staged binaries (never execute from SquashFS /dev/mtdblock1)
+flash_part() {
+    DEV="\$1"
+    SKIP="\$2"
+    COUNT="\$3"
+    EXP="\$4"
+    TRY=1
+    while [ "\$TRY" -le 2 ]; do
+        run_fe "\$DEV" 0 0
+        run_bb dd if="\$IMG" of="\$DEV" bs=65536 skip="\$SKIP" count="\$COUNT" conv=sync 2>/dev/null
+        GOT="\$(run_bb dd if="\$DEV" bs=65536 count="\$COUNT" 2>/dev/null | run_bb md5sum | run_bb awk '{print \$1}')"
+        if [ "\$GOT" = "\$EXP" ]; then
+            return 0
+        fi
+        TRY=\$((TRY + 1))
+    done
+    return 1
+}
+
+if flash_part /dev/mtd0 0 28 "\$MTD0_MD5" && flash_part /dev/mtd1 28 96 "\$MTD1_MD5"; then
+    run_led beep2
+else
+    run_led error
+fi
+
+run_bb sync
+run_bb sleep 1
+run_bb reboot -f
+EOF
+chmod 0700 "$STAGE/do-flash.sh"
+
+logger -t nas200-upgrade "Verified firmware (MD5=${CALC_MD5}); launching RAM-staged mtd0+mtd1 flasher..."
 /usr/bin/nas200-led upgrading 2>/dev/null || true
 
-# Stop non-essential daemons to free RAM during flash write
-/etc/init.d/S40ksmbd stop 2>/dev/null || true
-/etc/init.d/S60cron stop 2>/dev/null || true
-
-# Flash mtd0 (Kernel: 28 * 64 KiB = 1.75 MiB)
-flash_erase /dev/mtd0 0 0
-dd if="$IMG" of=/dev/mtd0 bs=65536 count=28 conv=sync
-
-# Flash mtd1 (RootFS + PID footer: 96 * 64 KiB = 6.00 MiB)
-flash_erase /dev/mtd1 0 0
-dd if="$IMG" of=/dev/mtd1 bs=65536 skip=28 count=96 conv=sync
-
-sync
-/usr/bin/nas200-led beep2 2>/dev/null || true
-logger -t nas200-upgrade "Firmware upgrade complete; rebooting..."
-( sleep 2 && /sbin/reboot ) &
-echo "Firmware upgraded successfully (MD5=${CALC_MD5}). Rebooting..."
+# Launch detached from CGI/SSH session using RAM-staged musl + busybox
+setsid "$STAGE/libc.so" --library-path "$STAGE" "$STAGE/busybox" sh "$STAGE/do-flash.sh" </dev/null >/dev/console 2>&1 &
+echo "Firmware verified OK (MD5=${CALC_MD5}). Flashing mtd0+mtd1 from RAM and rebooting..."
