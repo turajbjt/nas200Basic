@@ -4,6 +4,15 @@ All notable changes to **NAS200 Basic** are documented in this file. The current
 
 ---
 
+## [1.0.2] (Beta) — 2026-12-26
+
+### Changed
+- Fixed CI auto-release double-bump bug in `.github/workflows/ci.yml` by omitting `VERSION` from build artifacts and asserting exact version match before committing/tagging.
+- Added `nas200-gencert.c` (via `libmbedtls-dev`) to Check 1's strict `-Werror -D_FORTIFY_SOURCE=3 -fstack-protector-strong` C static check.
+- Guarded CI runner disk cleanup to run only when free disk space is below 35 GiB, saving ~90s per build.
+
+---
+
 ## [1.0.1] (Beta) — 2026-12-25
 
 ### Added
