@@ -234,4 +234,48 @@ RST_RES="$(curl -ksS -b "$COOKIE" -H "X-CSRF-Token: ${CSRF}" -X POST --data-bina
 printf '%s' "$RST_RES" | grep -q '"ok":true' || { echo "FAIL: cfg_restore failed: $RST_RES"; exit 1; }
 echo "PASS: cfg_restore succeeded cleanly over active bind-mounted /etc auth files"
 
-echo "=== ALL 10 QEMU i486SX (no387/32MB) VERIFICATION TESTS PASSED ==="
+# Shut down primary QEMU instance before Stage 11 RedBoot 0x0201 boot-protocol test
+if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+fi
+QEMU_PID=""
+
+echo "=== Test 11: Stock RedBoot 0x0201 Boot Protocol (Poisoned 0x9022c..0x90fff + Dummy Initrd) ==="
+SHIM_ELF="${WORKDIR}/redboot-shim.elf"
+RB_SERIAL="${WORKDIR}/redboot-serial.log"
+python3 tools/mk_redboot_shim.py \
+    --cmdline "console=ttyS0,38400 root=/dev/sda rootfstype=squashfs ro no387 redboot_shim_ok=1" \
+    --output "$SHIM_ELF"
+SERIAL_LOG="$RB_SERIAL"
+qemu-system-i386 \
+    -cpu 486 -m 32 -nographic -no-reboot \
+    -kernel "$SHIM_ELF" \
+    -initrd "$BZIMAGE" \
+    -drive "file=${ROOT_IMG},format=raw,if=ide,index=0,media=disk" \
+    >"$RB_SERIAL" 2>&1 &
+QEMU_PID=$!
+
+RB_OK=0
+for _ in $(seq 1 60); do
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        echo "ERROR: RedBoot-shim QEMU exited prematurely!" >&2
+        exit 1
+    fi
+    if grep -q "VFS: Mounted root (squashfs filesystem) readonly" "$RB_SERIAL" 2>/dev/null && \
+       grep -q "NAS200 login:" "$RB_SERIAL" 2>/dev/null; then
+        RB_OK=1
+        break
+    fi
+    sleep 1
+done
+
+if [ "$RB_OK" -ne 1 ]; then
+    echo "FAIL: Kernel did not reach login prompt under stock RedBoot 0x0201 boot protocol!" >&2
+    exit 1
+fi
+grep -q "redboot_shim_ok=1" "$RB_SERIAL" || { echo "FAIL: RedBoot cmd_line_ptr (0x93400) was lost!"; exit 1; }
+grep -q "BIOS-e801" "$RB_SERIAL" || { echo "FAIL: Expected BIOS-e801 (alt_mem_k=0x7c00) memory map!"; exit 1; }
+echo "PASS: bzImage booted cleanly under stock RedBoot 0x0201 (poisoned BP_init_size, dummy initrd cleared, cmd_line_ptr preserved, BIOS-e801 32 MiB RAM)"
+
+echo "=== ALL 11 QEMU i486SX (no387 + RedBoot 0x0201 / 32MB) VERIFICATION TESTS PASSED ==="

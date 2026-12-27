@@ -4,6 +4,16 @@ All notable changes to **NAS200 Basic** are documented in this file. The current
 
 ---
 
+## [1.1.2] (Beta) — 2026-12-27
+
+### Changed
+- Fixed critical real-hardware RedBoot 0x0201 pre-decompression bug in `0001-x86-nas200-redboot-boot-protocol.patch`: sanitize `boot_params` tail (`0x22c..0xfff`), populate `BP_init_size` (`VO__end - VO__text`), clear dummy initrd, and bump protocol version to `0x0202` inside `arch/x86/boot/compressed/head_32.S` BEFORE `BP_init_size(%esi)` is read.
+- Fixed off-by-4 `memset` in `head32.c` (`0x228` -> `0x22c`) so RedBoot's `cmd_line_ptr` (`0x93400`) is preserved instead of zeroed.
+- Improved physical NAS200 kernel config: lowered `CONFIG_PHYSICAL_START` from `0x1000000` to `0x200000` (2 MiB, leaving ~25 MiB contiguous upper RAM), added built-in fallback `CONFIG_CMDLINE` (`console=ttyS0,38400 root=/dev/mtdblock1 rootfstype=squashfs ro`), and switched PCI probing to `CONFIG_PCI_GODIRECT=y` (no BIOS scan on BIOS-less RedBoot).
+- Added Stage 11 QEMU verification (`tools/mk_redboot_shim.py` + `tools/qemu_test.sh`) proving `bzImage` boots cleanly under the exact stock RedBoot `0x0201` protocol with `0xDEADBEEF`-poisoned `boot_params` tail, dummy initrd, `e820_entries=0`/`alt_mem_k=0x7c00`, and `cmd_line_ptr=0x93400`, and corrected x86 RedBoot `linux` RAM-boot commands in `docs/RECOVERY.md`.
+
+---
+
 ## [1.1.1] (Beta) — 2026-12-27
 
 ### Changed

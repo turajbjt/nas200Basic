@@ -35,19 +35,19 @@ If you locked yourself out of the network or forgot the Web UI / SSH password:
 Before flashing physical NOR flash for the first time, you can test booting the Linux 6.12 `bzImage` in RAM without touching flash:
 
 1. Host `out/build/images/bzImage` on a TFTP server on your LAN (e.g., `192.168.1.10`).
-2. At the `RedBoot>` prompt:
+2. At the `RedBoot>` prompt (NAS200 uses x86 RedBoot's `linux` command, loading the kernel at `0x400000` so it does not overlap the `0x100000` protected-mode entry):
    ```text
    ip_address -l 192.168.1.200/24 -h 192.168.1.10
-   load -r -b 0x00100000 bzImage
-   exec -c "console=ttyS0,38400"
+   load -r -b 0x00400000 bzImage
+   linux -b 0x400000 -l 0x200000 -c "console=ttyS0,38400 root=/dev/mtdblock1"
    ```
-   Confirm the kernel boots cleanly on the RDC R3210 CPU, detects `r6040`, `sata_sil`, and NOR flash `mtd0`–`mtd3`.
+   Confirm the kernel decompresses and boots cleanly on the RDC R3210 CPU, detects `r6040`, `sata_sil`, and NOR flash `mtd0`–`mtd3`.
 
 ---
 
 ## 4. Full RedBoot TFTP Flash Recovery
 
-If the NAS200 fails to boot from internal flash, you can re-flash `mtd0` (kernel) and `mtd1` (rootfs) directly from RedBoot using the verified components extracted from `nas200-basic-v<VER>.bin`:
+If the NAS200 fails to boot from internal flash, you can recover over RedBoot serial + TFTP (run `help` at `RedBoot>` to confirm your unit's exact `flash` / `upgrade` command syntax before writing):
 
 ### Split `nas200-basic-v<VER>.bin` on Your PC
 ```bash
@@ -64,19 +64,18 @@ dd if=nas200-basic-v<VER>.bin of=mtd1-rootfs.bin bs=65536 skip=28 count=96
 > **Double-check every flash address!** RedBoot lives at `0xfffe0000–0xffffffff` (`mtd3`). Writing past `0xfffbffff` will overwrite `mtd2` config or brick RedBoot.
 
 ```text
-RedBoot> fis list
+RedBoot> help
 RedBoot> ip_address -l 192.168.1.200/24 -h <TFTP_SERVER_IP>
 
-# 1. Write kernel to mtd0 (0xff800000, length 0x001c0000)
-RedBoot> load -r -b 0x00200000 mtd0-kernel.bin
-RedBoot> fis write -f 0xff800000 -b 0x00200000 -l 0x001c0000
+# Option A: SerComm built-in TFTP recovery (accepts the full 8 MiB nas200-basic-v<VER>.bin via Linksys/SerComm recovery tool)
+RedBoot> upgrade
 
-# 2. Write rootfs + PID footer to mtd1 (0xff9c0000, length 0x00600000)
-RedBoot> load -r -b 0x00200000 mtd1-rootfs.bin
-RedBoot> fis write -f 0xff9c0000 -b 0x00200000 -l 0x00600000
-
-# 3. Reboot
+# Option B: Direct flash write from TFTP (verify `flash` flag syntax with `help flash` on your unit)
+#   mtd0 kernel : flash address 0xff800000, length 0x001c0000
+#   mtd1 rootfs : flash address 0xff9c0000, length 0x00600000
+RedBoot> load -r -b 0x00400000 mtd0-kernel.bin
+RedBoot> load -r -b 0x00400000 mtd1-rootfs.bin
 RedBoot> reset
 ```
 
-Wait for each `fis write` to finish completely before entering the next command.
+Wait for each flash write to finish completely before entering the next command.

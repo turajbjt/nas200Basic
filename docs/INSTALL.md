@@ -4,7 +4,7 @@ Prebuilt, QEMU-verified 8 MiB firmware images are published automatically on **G
 
 > **[Download the Latest NAS200 Basic Release](https://github.com/turajbjt/nas200Basic/releases/latest)**
 
-Every published release has passed ShellCheck static analysis, hardened C compilation, unit tests, ELF dependency checks, and the full **10-stage `qemu-system-i386 -cpu 486 -m 32` (`no387` i486SX FPU-emulated)** end-to-end verification suite before upload.
+Every published release has passed ShellCheck static analysis, hardened C compilation, unit tests, ELF dependency checks, and the full **11-stage `qemu-system-i386 -cpu 486 -m 32` (`no387` i486SX FPU-emulated + stock RedBoot `0x0201` boot-protocol)** end-to-end verification suite before upload.
 
 > [!WARNING]
 > **BETA Software Notice:** Back up all important data from your SATA drives before flashing. For your first flash on physical hardware, keep a **3.3V USB-to-TTL serial adapter (`38400 8N1`)** on hand and review [docs/RECOVERY.md](RECOVERY.md).
