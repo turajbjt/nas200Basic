@@ -167,7 +167,7 @@ jobs:
           path: |
             out/build/images/bzImage
             out/build/images/rootfs.squashfs
-            out/release/nas200-basic-v*.bin
+            out/release/nas200-basic-v${{ steps.ver.outputs.version }}.bin
             out/release/SHA256SUMS.txt
           retention-days: 14
 
@@ -188,7 +188,7 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: nas200-basic-firmware-v${{ needs.build-and-pack.outputs.version }}
-          path: .
+          path: out
 
       - name: Install QEMU i386 & test utilities
         run: |

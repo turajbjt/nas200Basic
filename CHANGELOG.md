@@ -4,6 +4,14 @@ All notable changes to **NAS200 Basic** are documented in this file. The current
 
 ---
 
+## [1.1.1] (Beta) — 2026-12-27
+
+### Changed
+- Fixed Check 3 CI artifact download path (`path: out`) in `.github/workflows/ci.yml` to match the `out/` least-common-ancestor archive layout after removing `VERSION` from uploaded artifacts, unblocking QEMU verification and GitHub Release publishing.
+- Pinned Check 2's uploaded firmware artifact path to exact `out/release/nas200-basic-v${{ steps.ver.outputs.version }}.bin` and updated docs/Makefile references to the 10-stage `no387` QEMU verification suite.
+
+---
+
 ## [1.1.0] (Beta) — 2026-12-26
 
 ### Changed

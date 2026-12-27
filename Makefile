@@ -25,7 +25,7 @@ help:
 	@echo "  make bump            Auto-increment patch version in VERSION, README.md, index.html & CHANGELOG.md"
 	@echo "  make rebuild-kernel  Clean and rebuild Linux kernel after editing linux.config"
 	@echo "  make test-unit       Run firmware packer & release bumper unit tests"
-	@echo "  make test-qemu       Boot built firmware in QEMU (-cpu 486 -m 32) and run 8-stage tests"
+	@echo "  make test-qemu       Boot built firmware in QEMU (-cpu 486 -m 32, no387) and run 10-stage tests"
 	@echo "  make clean           Remove out/ (preserves dl/ and .ccache/)"
 
 all: build pack

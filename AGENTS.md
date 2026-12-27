@@ -9,7 +9,7 @@ Every change made in this repository MUST follow this end-to-end release pipelin
 2. **Update Documentation Automatically**
    - Always keep `CHANGELOG.md`, `README.md`, and relevant `docs/*.md` (`docs/INSTALL.md`, `docs/HARDWARE.md`, `docs/STORAGE.md`, `docs/RECOVERY.md`, `docs/WEBUI.md`, `docs/CLI.md`) updated to reflect every user-visible or operational change and the new release version.
 3. **Complete Testing Before Releasing**
-   - Run all syntax & static checks (`sh -n`, `bash -n`, `shellcheck -S error`, `python3 -m py_compile`, `node --check webui/app.js`), hardened C compilation (`-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Werror -Wformat=2 -Wshadow`), unit tests (`make test-unit`), ELF dependency audit (`tools/check_elf_deps.py`), and the full **8-stage QEMU `i486` / 32 MB verification suite** (`make test-qemu`).
+   - Run all syntax & static checks (`sh -n`, `bash -n`, `shellcheck -S error`, `python3 -m py_compile`, `node --check webui/app.js`), hardened C compilation (`-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Werror -Wformat=2 -Wshadow`), unit tests (`make test-unit`), ELF dependency audit (`tools/check_elf_deps.py`), and the full **10-stage QEMU `i486` / 32 MB (`no387`) verification suite** (`make test-qemu`).
 4. **Build New Downloadable Firmware Artifacts**
    - Rebuild any modified Buildroot packages/overlays, pack the stock-compatible 8 MiB `.bin` image (`make all release-bundle`), verify it fits comfortably inside `mtd0` + `mtd1`, and verify `out/release/SHA256SUMS.txt` before publishing.
 5. **Publish & Tag Automatically**

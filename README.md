@@ -11,7 +11,7 @@ Its goal is strictly to bring the original stock Linksys NAS200 abilities to mod
 
 ## Download Prebuilt Firmware
 
-Prebuilt, QEMU-verified firmware images are published automatically on **GitHub Releases** (currently 1.1.0):
+Prebuilt, QEMU-verified firmware images are published automatically on **GitHub Releases** (currently 1.1.1):
 
 > **[Download the Latest NAS200 Basic Release](https://github.com/turajbjt/nas200Basic/releases/latest)**
 
@@ -69,7 +69,7 @@ make docker
 # 2. Compile Linux 6.12 LTS + rootfs, pack the 8 MiB .bin, and generate SHA256SUMS.txt
 make all release-bundle
 
-# 3. Verify image format & run 8-stage QEMU (-cpu 486 -m 32) end-to-end verification
+# 3. Verify image format & run 10-stage QEMU (-cpu 486 -m 32, no387) end-to-end verification
 make test-unit
 make test-qemu
 ```
